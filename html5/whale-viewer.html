@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>座头鲸模型查看</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1520;
+    font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif; color: #dce6ee; }
+  #view { position: fixed; inset: 0; display: block; }
+  .panel { position: fixed; top: 12px; left: 12px; width: 236px; padding: 12px 14px;
+    background: rgba(12, 24, 36, .78); border: 1px solid rgba(255,255,255,.08); border-radius: 10px;
+    backdrop-filter: blur(6px); user-select: none; }
+  .panel h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+  .panel dl { margin: 0 0 10px; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px;
+    font-size: 12px; color: #9fb3c4; }
+  .panel dd { margin: 0; text-align: right; color: #dce6ee; font-variant-numeric: tabular-nums; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin: 6px 0; }
+  .row label { cursor: pointer; }
+  select, button { font: inherit; color: inherit; background: #1b2e40; border: 1px solid #2d4a63;
+    border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  button:hover, select:hover { background: #24405a; }
+  .btns { display: flex; gap: 6px; margin-top: 10px; }
+  .btns button { flex: 1; }
+  .hint { margin-top: 10px; font-size: 11px; color: #7890a4; }
+  .credit { position: fixed; right: 12px; bottom: 10px; font-size: 11px; color: #7890a4; }
+  .credit a { color: inherit; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
+  #loading .box { text-align: center; }
+  #loading .bar { width: 220px; height: 4px; margin-top: 8px; background: #1b2e40; border-radius: 2px; overflow: hidden; }
+  #loading .fill { height: 100%; width: 0; background: #5fb2e8; transition: width .15s; }
+  #error { color: #ff8a80; max-width: 420px; text-align: center; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/three/three.module.js",
+    "three/addons/": "./vendor/three/addons/"
+} }
+</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div class="panel">
+  <h1>座头鲸 · 精细模型</h1>
+  <dl>
+    <dt>顶点</dt><dd id="i-verts">–</dd>
+    <dt>三角面</dt><dd id="i-tris">–</dd>
+    <dt>贴图</dt><dd id="i-tex">–</dd>
+    <dt>尺寸 (长×宽×高)</dt><dd id="i-size">–</dd>
+  </dl>
+  <div class="row"><label for="o-env">光照</label>
+    <select id="o-env">
+      <option value="studio">影棚</option>
+      <option value="ocean">海水</option>
+      <option value="dark">暗场</option>
+    </select></div>
+  <div class="row"><label for="o-rotate">自动旋转</label><input type="checkbox" id="o-rotate" checked></div>
+  <div class="row"><label for="o-wire">线框</label><input type="checkbox" id="o-wire"></div>
+  <div class="row"><label for="o-tex">显示贴图</label><input type="checkbox" id="o-tex" checked></div>
+  <div class="row"><label for="o-grid">地面网格</label><input type="checkbox" id="o-grid" checked></div>
+  <div class="btns">
+    <button id="b-reset">重置视角</button>
+    <button id="b-fs">全屏</button>
+  </div>
+  <div class="hint">左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 双击聚焦到该点</div>
+</div>
+
+<div class="credit">模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）</div>
+
+<div id="loading"><div class="box"><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const MODEL_URL = './models/humpback-whale.glb';
+const $ = (id) => document.getElementById(id);
+
+const canvas = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 500);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.8;
+
+// 环境光照（PMREM 预过滤，用于 PBR 反射）
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environment = envTex;
+
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0005;
+scene.add(sun, sun.target);
+const hemi = new THREE.HemisphereLight(0xbfd9ff, 0x1a2633, 0.4);
+scene.add(hemi);
+
+// 地面：只接收阴影 + 网格
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.35 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+let grid = null;
+
+const ENVS = {
+  studio: { bg: 0x2a3440, fog: null, exposure: 1.0, envI: 1.0, sun: 0xffffff, sunI: 1.6, hemi: 0.4 },
+  ocean:  { bg: 0x0d3a55, fog: 0x0d3a55, exposure: 1.05, envI: 0.6, sun: 0xa8e0ff, sunI: 1.8, hemi: 0.8 },
+  dark:   { bg: 0x07090c, fog: null, exposure: 1.3, envI: 0.35, sun: 0xffffff, sunI: 2.2, hemi: 0.1 },
+};
+
+let model = null, materials = [], radius = 1, home = null;
+
+function applyEnv(name) {
+  const e = ENVS[name];
+  scene.background = new THREE.Color(e.bg);
+  scene.fog = e.fog ? new THREE.Fog(e.fog, radius * 2, radius * 9) : null;
+  renderer.toneMappingExposure = e.exposure;
+  scene.environmentIntensity = e.envI;
+  sun.color.set(e.sun); sun.intensity = e.sunI;
+  hemi.intensity = e.hemi;
+  if (grid) grid.material.opacity = name === 'dark' ? 0.12 : 0.22;
+}
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+const loader = new GLTFLoader();
+loader.load(MODEL_URL, (gltf) => {
+  model = gltf.scene;
+
+  // 居中：底部贴地，水平居中
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  model.position.set(-center.x, -box.min.y, -center.z);
+  scene.add(model);
+  radius = size.length() / 2;
+
+  let verts = 0, tris = 0;
+  const textures = new Set();
+  model.traverse((o) => {
+    if (!o.isMesh) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    const g = o.geometry;
+    verts += g.attributes.position.count;
+    tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
+    for (const m of [].concat(o.material)) {
+      if (materials.includes(m)) continue;
+      m.userData.maps = {};
+      for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap']) {
+        if (m[k]) { textures.add(m[k]); m.userData.maps[k] = m[k]; m[k].anisotropy = renderer.capabilities.getMaxAnisotropy(); }
+      }
+      materials.push(m);
+    }
+  });
+
+  const fmt = (n) => Math.round(n).toLocaleString('zh-CN');
+  $('i-verts').textContent = fmt(verts);
+  $('i-tris').textContent = fmt(tris);
+  $('i-tex').textContent = [...textures].map((t) => t.image ? `${t.image.width}²` : '?').join(' / ') || '无';
+  const dims = [size.z, size.x, size.y].map((v) => v.toFixed(2)).join(' × ');
+  $('i-size').textContent = dims;
+
+  // 地面、网格、灯光按模型尺寸摆放
+  ground.scale.setScalar(radius * 20);
+  grid = new THREE.GridHelper(radius * 6, 30, 0x88aacc, 0x88aacc);
+  grid.material.transparent = true;
+  grid.position.y = 0.001;
+  scene.add(grid);
+  sun.position.set(radius * 1.2, radius * 2.5, radius * 1.5);
+  const sc = sun.shadow.camera;
+  sc.left = sc.bottom = -radius * 1.3; sc.right = sc.top = radius * 1.3;
+  sc.near = 0.1; sc.far = radius * 8;
+  sc.updateProjectionMatrix();
+
+  // 初始视角：斜前方
+  controls.target.set(0, size.y * 0.45, 0);
+  camera.position.set(radius * 1.9, radius * 0.8, radius * 1.6);
+  camera.near = radius / 100; camera.far = radius * 50;
+  camera.updateProjectionMatrix();
+  controls.minDistance = radius * 0.15;
+  controls.maxDistance = radius * 8;
+  controls.update();
+  home = { pos: camera.position.clone(), target: controls.target.clone() };
+
+  applyEnv($('o-env').value);
+  $('loading').style.display = 'none';
+}, (ev) => {
+  if (ev.lengthComputable) {
+    const p = ev.loaded / ev.total;
+    $('l-fill').style.width = (p * 100).toFixed(0) + '%';
+    $('l-text').textContent = `正在加载模型… ${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB`;
+  }
+}, (err) => {
+  console.error(err);
+  const hint = location.protocol === 'file:'
+    ? '请通过本地 HTTP 服务打开本页（例如在 html5 目录运行 python3 -m http.server），浏览器不允许 file:// 加载模块和模型。'
+    : String(err && err.message || err);
+  $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
+});
+
+// 控件
+$('o-env').addEventListener('change', (e) => applyEnv(e.target.value));
+$('o-rotate').addEventListener('change', (e) => { controls.autoRotate = e.target.checked; });
+$('o-wire').addEventListener('change', (e) => { for (const m of materials) m.wireframe = e.target.checked; });
+$('o-tex').addEventListener('change', (e) => {
+  for (const m of materials) {
+    for (const [k, t] of Object.entries(m.userData.maps)) m[k] = e.target.checked ? t : null;
+    m.needsUpdate = true;
+  }
+});
+$('o-grid').addEventListener('change', (e) => { if (grid) grid.visible = e.target.checked; ground.visible = e.target.checked; });
+$('b-reset').addEventListener('click', () => {
+  if (!home) return;
+  camera.position.copy(home.pos);
+  controls.target.copy(home.target);
+  controls.update();
+});
+$('b-fs').addEventListener('click', () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.();
+});
+
+// 双击聚焦
+const ray = new THREE.Raycaster();
+canvas.addEventListener('dblclick', (e) => {
+  if (!model) return;
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera);
+  const hit = ray.intersectObject(model, true)[0];
+  if (hit) { camera.position.add(hit.point.clone().sub(controls.target)); controls.target.copy(hit.point); controls.update(); }
+});
+
+renderer.setAnimationLoop(() => {
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
