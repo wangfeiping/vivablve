@@ -51,6 +51,63 @@ const UW_DEEP = new THREE.Color(0x03243a);       // 水下深处的雾色
 const PORT_DIST = 1.5;          // 半水半空：假想防水罩到镜头的距离（米），决定水线能出现的相机高度范围
 const PORT_WAVE = 0.12;         // 防水罩处水面起伏的最大幅度（米）
 
+// ---- 跃身激起的浪：身体穿过海面时产生“波源”，每个波源有中心的隆起/凹坑（随后回弹振荡）
+//      和向外扩散的环形波列。波速按深水色散关系：ω² = g·k，波列前沿以群速度 ω/(2k) 推进，
+//      所以长波跑在前面、短波跟在后面，越远越低、逐渐消失。
+const WAVE_SOURCES = 12;
+const WAVE_GLSL = /* glsl */`
+  uniform vec4 uWaveSrc[${WAVE_SOURCES}];     // xy = 位置(x,z)，z = 产生时刻，w = 振幅（米，正 = 隆起，负 = 凹坑）
+  uniform float uWaveTime;
+  float waveRing(float r, float tau, float k) {
+    float w = sqrt(9.8 * k), R = 0.5 * w / k * tau;            // 群速度 = 相速度 / 2
+    float spread = 0.8 + 0.7 * tau;
+    float env = r < R ? exp(-(R - r) / spread) : exp(-(r - R) * (r - R) / 1.2);
+    return env * sin(k * r - w * tau);
+  }
+  float breachWave(vec2 p) {
+    float h = 0.0;
+    for (int i = 0; i < ${WAVE_SOURCES}; i++) {
+      vec4 s = uWaveSrc[i];
+      float tau = uWaveTime - s.z;
+      if (s.w == 0.0 || tau < 0.0 || tau > 16.0) continue;
+      float r = length(p - s.xy);
+      if (r > 60.0) continue;
+      float core = exp(-r * r / 7.0) * cos(4.2 * tau) * exp(-1.3 * tau);          // 中心隆起/凹坑并回弹
+      float rings = (1.0 * waveRing(r, tau, 0.7) + 0.55 * waveRing(r, tau, 1.9))   // 长波 + 短波
+                  * smoothstep(0.0, 0.35, tau) * exp(-0.1 * tau) / sqrt(1.0 + 0.25 * r);
+      h += s.w * (core + rings);
+    }
+    return h;
+  }
+  vec2 breachWaveGrad(vec2 p) {
+    const float e = 0.2;
+    return vec2(breachWave(p + vec2(e, 0.0)) - breachWave(p - vec2(e, 0.0)),
+                breachWave(p + vec2(0.0, e)) - breachWave(p - vec2(0.0, e))) / (2.0 * e);
+  }
+`;
+
+// 海面网格：以原点（鲸鱼跃身处）为中心的环形网格，36 米内每 0.3 米一圈，之外逐圈放大到 15 公里。
+// 建在 XY 平面上（与 PlaneGeometry 相同），使用时绕 X 轴转 -90°。
+function makeSurfaceGeometry() {
+  const radii = [];
+  for (let j = 0; j <= 120; j++) radii.push(j * 0.3);
+  while (radii[radii.length - 1] < 15000) radii.push(radii[radii.length - 1] * 1.06);
+  const A = 256, pos = [], idx = [];
+  for (const r of radii) for (let i = 0; i <= A; i++) {
+    const th = (i / A) * Math.PI * 2;
+    pos.push(Math.cos(th) * r, Math.sin(th) * r, 0);
+  }
+  for (let j = 0; j < radii.length - 1; j++) for (let i = 0; i < A; i++) {
+    const a = j * (A + 1) + i, b = a + 1, c = a + A + 1, d = c + 1;
+    idx.push(a, c, b, c, d, b);                 // 从 +Z 看逆时针：法线朝上（转动后朝 +Y）
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeBoundingSphere();
+  return g;
+}
+
 export class OceanEnvironment {
   constructor({ renderer, scene, camera, sun, base = '.' }) {
     this.renderer = renderer;
@@ -78,6 +135,11 @@ export class OceanEnvironment {
       uWaterColor: { value: UW_SHALLOW.clone() },
       uCaustic: { value: 1.0 },
     };
+
+    // 跃身激起的浪（所有海面相关材质共用）
+    this.waveSrc = Array.from({ length: WAVE_SOURCES }, () => new THREE.Vector4(0, 0, -100, 0));
+    this.waveUniforms = { uWaveSrc: { value: this.waveSrc }, uWaveTime: { value: 0 } };
+    this.surfaceGeometry = makeSurfaceGeometry();
 
     const loader = new THREE.TextureLoader();
     this.normals = loader.load(`${base}/textures/waternormals.jpg`, (t) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; });
@@ -185,7 +247,7 @@ export class OceanEnvironment {
 
   // ---------------------------------------------------------------- 海面（从上方看）
   _buildWater() {
-    const water = new Water(new THREE.PlaneGeometry(30000, 30000), {
+    const water = new Water(this.surfaceGeometry, {
       textureWidth: 1024, textureHeight: 1024,
       waterNormals: this.normals,
       sunDirection: this.sunDir.clone(),
@@ -198,6 +260,26 @@ export class OceanEnvironment {
     water.rotation.x = -Math.PI / 2;
     water.material.transparent = true;
     water.material.uniforms.size.value = 1.6;
+    // 跃身激起的浪：顶点上下起伏，法线叠加波面斜率，陡的浪尖稍微泛白
+    Object.assign(water.material.uniforms, this.waveUniforms);
+    water.material.vertexShader = water.material.vertexShader
+      .replace('void main() {', WAVE_GLSL + '\nvarying vec2 vWaveGrad;\nvoid main() {')
+      .replace(/mirrorCoord = modelMatrix \* vec4\( position, 1\.0 \);\s*worldPosition = mirrorCoord\.xyzw;\s*mirrorCoord = textureMatrix \* mirrorCoord;\s*vec4 mvPosition =\s*modelViewMatrix \* vec4\( position, 1\.0 \);/,
+        `worldPosition = modelMatrix * vec4( position, 1.0 );
+         worldPosition.y += breachWave( worldPosition.xz );
+         vWaveGrad = breachWaveGrad( worldPosition.xz );
+         mirrorCoord = textureMatrix * worldPosition;
+         vec4 mvPosition = viewMatrix * worldPosition;`);
+    water.material.fragmentShader = water.material.fragmentShader
+      .replace('void main() {', 'varying vec2 vWaveGrad;\nvoid main() {')
+      .replace('vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );',
+        'vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) + vec3( -vWaveGrad.x, 0.0, -vWaveGrad.y ) * 2.5 );')
+      // 倒影按波面斜率扭曲：浪的起伏主要就是靠倒影的变形看出来的
+      .replace('vec2 distortion = surfaceNormal.xz * ( 0.001 + 1.0 / distance ) * distortionScale;',
+        'vec2 distortion = surfaceNormal.xz * ( 0.001 + 1.0 / distance ) * distortionScale - vWaveGrad * 0.2;')
+      .replace('vec3 outgoingLight = albedo;',
+        'vec3 outgoingLight = mix( albedo, vec3( 0.75, 0.8, 0.85 ), 0.55 * smoothstep( 0.35, 0.8, length( vWaveGrad ) ) );');
+    if (!water.material.vertexShader.includes('breachWave( worldPosition.xz )')) console.warn('ocean: Water.js 顶点着色器未能打补丁');
     water.renderOrder = 1;
     this.water = water;
     this.root.add(water);
@@ -213,22 +295,26 @@ export class OceanEnvironment {
     this.fogAbove = new THREE.FogExp2(HAZE, 0.00007);
     this.fogBelow = new THREE.FogExp2(0xffffff, this.uwFog.density);
     this.fogBelow.color = this.uwFog.color;          // 与水下各材质共用同一个颜色对象
-    const surf = new THREE.Mesh(new THREE.PlaneGeometry(30000, 30000), new THREE.ShaderMaterial({
+    const surf = new THREE.Mesh(this.surfaceGeometry, new THREE.ShaderMaterial({
       uniforms: {
+        ...this.waveUniforms,
         uTime: U.uTime, normalSampler: { value: this.normals },
         uFogColor: { value: this.uwFog.color }, uFogDensity: { value: this.uwFog.density },
         uDeep: { value: UW_DEEP }, uSun: { value: this.sunDir },
       },
       vertexShader: /* glsl */`
-        varying vec3 vWorld;
+        ${WAVE_GLSL}
+        varying vec3 vWorld; varying vec2 vWaveGrad;
         void main() {
           vec4 w = modelMatrix * vec4(position, 1.0);
+          w.y += breachWave(w.xz);
+          vWaveGrad = breachWaveGrad(w.xz);
           vWorld = w.xyz;
           gl_Position = projectionMatrix * viewMatrix * w;
         }`,
       fragmentShader: /* glsl */`
         uniform float uTime; uniform sampler2D normalSampler; uniform vec3 uFogColor, uDeep, uSun; uniform float uFogDensity;
-        varying vec3 vWorld;
+        varying vec3 vWorld; varying vec2 vWaveGrad;
         vec2 tn(vec2 uv) { return texture2D(normalSampler, uv).rg * 2.0 - 1.0; }
         // 海面法线（朝上）：长涌浪 + 中等波 + 细碎波纹，各自朝不同方向移动
         vec3 waveNormal(vec2 p, float fade) {
@@ -236,7 +322,7 @@ export class OceanEnvironment {
                  + tn(p / 7.3 + vec2(-0.021, 0.016) * uTime) * 0.8
                  + tn(p / 2.6 + vec2(0.035, -0.028) * uTime) * 0.55 * fade
                  + tn(p / 0.9 + vec2(-0.05, -0.043) * uTime) * 0.3 * fade;
-          return normalize(vec3(g.x * 0.3, 1.0, g.y * 0.3));
+          return normalize(vec3(g.x * 0.3 - vWaveGrad.x, 1.0, g.y * 0.3 - vWaveGrad.y));
         }
         void main() {
           vec3 D = vWorld - cameraPosition;
@@ -436,6 +522,29 @@ export class OceanEnvironment {
     this.splash.clear();
   }
 
+  // 在 (x, z) 处激起浪：amp > 0 隆起（出水），< 0 凹坑（入水）。
+  // 0.5 秒内 4 米以内的同号波源合并（同一次出入水的多个身体点），振幅累加到上限。
+  waveImpulse(x, z, amp) {
+    const t = this.time;
+    for (const s of this.waveSrc) {
+      if (s.w !== 0 && t - s.z < 0.5 && Math.sign(s.w) === Math.sign(amp) && Math.hypot(s.x - x, s.y - z) < 4) {
+        const k = Math.abs(amp) / (Math.abs(s.w) + Math.abs(amp));
+        s.x += (x - s.x) * k; s.y += (z - s.y) * k;
+        s.w = THREE.MathUtils.clamp(s.w + amp, -0.75, 0.45);
+        return;
+      }
+    }
+    // 换掉已经消失或影响最小的波源
+    let best = this.waveSrc[0], bestScore = Infinity;
+    for (const s of this.waveSrc) {
+      const score = s.w === 0 ? -1 : Math.abs(s.w) * Math.exp(-0.2 * (t - s.z));
+      if (score < bestScore) { best = s; bestScore = score; }
+    }
+    best.set(x, z, t, THREE.MathUtils.clamp(amp, -0.75, 0.45));
+  }
+
+  clearWaves() { for (const s of this.waveSrc) s.set(0, 0, -100, 0); }
+
   // 传入身体上的跟踪点（世界坐标），用于出入水的浪花和出水后身上往下淌的水
   track(points, dt) {
     if (this.enabled) this.splash.track(points, dt);
@@ -476,6 +585,8 @@ export class OceanEnvironment {
     this.time += dt;
     this.uniforms.uTime.value = this.time;
     this.water.material.uniforms.time.value = this.time * 0.6;
+    this.waveUniforms.uWaveTime.value = this.time;
+    for (const w of this.waveSrc) if (w.w !== 0 && this.time - w.z > 16) w.set(0, 0, -100, 0);
     const cam = this.camera.position;
     this.camera.updateMatrixWorld();
     this.split = this._portCrossesSurface();
@@ -556,11 +667,13 @@ export class OceanEnvironment {
         tAbove: { value: this.rtAbove.texture }, tBelow: { value: this.rtBelow.texture },
         uInvProj: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() },
         uTime: { value: 0 }, uPort: { value: PORT_DIST }, uBelowGain: { value: EXPOSURE_BELOW / EXPOSURE_ABOVE },
+        ...this.waveUniforms,
       },
       vertexShader: /* glsl */`varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
       fragmentShader: /* glsl */`
         uniform sampler2D tAbove, tBelow; uniform mat4 uInvProj, uCamWorld; uniform float uTime, uPort, uBelowGain;
         varying vec2 vUv;
+        ${WAVE_GLSL}
         // 防水罩处的水面高度：几组不同方向、不同波长的波叠加，再加细碎波纹
         float wave(vec2 p, float t) {
           float h = 0.050 * sin(dot(p, vec2(0.83, 0.31)) * 1.1 + t * 1.30)
@@ -577,7 +690,7 @@ export class OceanEnvironment {
         }
         void main() {
           vec3 P = portPoint(vUv);
-          float s = P.y - wave(P.xz, uTime);                // >0：水线以上
+          float s = P.y - wave(P.xz, uTime) - breachWave(P.xz);   // >0：水线以上
           // 水线附近的水膜：轻微折射，让画面在水线两侧有点扭曲
           float near = exp(-abs(s) / 0.03);
           vec2 wob = vec2(sin(P.x * 40.0 + uTime * 3.0), cos(P.z * 37.0 - uTime * 2.6)) * 0.004 * near;
@@ -699,12 +812,27 @@ class Splash {
     this.foamTex = new THREE.CanvasTexture(cv);
     this.foamTex.colorSpace = THREE.SRGBColorSpace;
     this.foams = [];
-    const fg = new THREE.PlaneGeometry(1, 1);
+    const fg = new THREE.PlaneGeometry(1, 1, 16, 16);     // 细分：泡沫要贴着起伏的浪
     fg.rotateX(-Math.PI / 2);
+    const wu = env.waveUniforms;
+    const followWaves = (shader) => {
+      Object.assign(shader.uniforms, wu);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\n' + WAVE_GLSL)
+        .replace('#include <project_vertex>', `
+          vec4 foamWorld = modelMatrix * vec4(transformed, 1.0);
+          foamWorld.y = breachWave(foamWorld.xz) + 0.03;
+          vec4 mvPosition = viewMatrix * foamWorld;
+          gl_Position = projectionMatrix * mvPosition;`);
+    };
     for (let i = 0; i < 70; i++) {
-      const m = new THREE.Mesh(fg, new THREE.MeshBasicMaterial({
-        map: this.foamTex, transparent: true, depthWrite: false, opacity: 0, color: new THREE.Color(1.5, 1.55, 1.6),
-      }));
+      const mat = new THREE.MeshBasicMaterial({
+        map: this.foamTex, transparent: true, depthWrite: false, opacity: 0, color: new THREE.Color(1.15, 1.2, 1.25),
+      });
+      mat.onBeforeCompile = followWaves;
+      mat.customProgramCacheKey = () => 'ocean-foam';
+      const m = new THREE.Mesh(fg, mat);
+      m.frustumCulled = false;
       m.visible = false;
       m.position.y = 0.03;
       m.renderOrder = 2;
@@ -765,10 +893,25 @@ class Splash {
       }
     }
     if (s > 1.2) this.foam(p.x, p.z, 1.2 + s * 0.35);
+    // 激起的浪：出水把水顶起，入水砸出凹坑
+    this.env.waveImpulse(p.x, p.z, (entering ? -1 : 1) * Math.min(0.12, s * 0.014));
   }
 
   track(points, dt) {
     if (dt <= 0) return;
+    // 贴着海面快速游动的身体会把水顶起（尾迹上涌），每 0.3 秒取最快的一个点
+    this.wakeTimer = (this.wakeTimer ?? 0) + dt;
+    if (this.wakeTimer > 0.3) {
+      let best = null, bestV = 2.0;
+      points.forEach((p, i) => {
+        const prev = this.prev.get(i);
+        if (!prev || p.y > 0 || p.y < -2.0) return;
+        const v = Math.hypot(p.x - prev.x, p.z - prev.z) / dt;
+        if (v > bestV) { best = p; bestV = v; }
+      });
+      if (best) this.env.waveImpulse(best.x, best.z, Math.min(0.08, bestV * 0.008) * (1 + best.y / 2.0));
+      this.wakeTimer = 0;
+    }
     points.forEach((p, i) => {
       const prev = this.prev.get(i);
       if (prev) {
@@ -802,6 +945,7 @@ class Splash {
     this.life.fill(0); this.pos.fill(-1e6);
     for (const m of this.foams) { m.visible = false; m.userData.life = m.userData.max; }
     this.resetTracking();
+    this.env.clearWaves();
     this.points.geometry.attributes.position.needsUpdate = true;
   }
 
@@ -833,7 +977,7 @@ class Splash {
       if (t >= 1) { m.visible = false; continue; }
       const s = THREE.MathUtils.lerp(u.r0, u.r1, 1 - Math.pow(1 - t, 2)) * 2;
       m.scale.set(s, 1, s);
-      m.material.opacity = 0.95 * Math.min(1, t * 12) * Math.pow(1 - t, 1.3);
+      m.material.opacity = 0.6 * Math.min(1, t * 12) * Math.pow(1 - t, 1.3);
     }
   }
 }
