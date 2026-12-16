@@ -41,7 +41,8 @@ function inverseACES(color, exposure) {          // 显示颜色（线性）→ 
 const PANO = {
   url: 'textures/aialik-bay-panorama.jpg',
   width: 4096, height: 1040, horizonRow: 980,   // 照片里海岸线（地平线）所在的行
-  copyFov: 60,                                  // 每份照片覆盖的水平角度：6 份（正、镜像交替）拼成 360°
+  copyFov: 60,                                  // 每份照片覆盖的水平角度：3 份（镜像、正、镜像）拼成半圈雪山
+  mountainArc: 180,                             // 雪山只占这么大的水平角度，另一半是开阔的海平面
   centerAzimuth: 180,                           // 正向那一份朝向 -X（几个预设视角大致都朝这个方向看）
 };
 const HAZE = inverseACES(new THREE.Color(0x60719d), EXPOSURE_ABOVE);   // 远处海面的颜色（取自照片海岸线下方）
@@ -170,6 +171,7 @@ export class OceanEnvironment {
       uSize: { value: new THREE.Vector2(PANO.width, PANO.height) },
       uHorizon: { value: PANO.horizonRow },
       uCenter: { value: THREE.MathUtils.degToRad(PANO.centerAzimuth) },
+      uArc: { value: THREE.MathUtils.degToRad(PANO.mountainArc / 2) },
       uZenith: { value: new THREE.Color(0x3a64b4) },             // 天顶颜色（显示颜色）
       uSea: { value: new THREE.Color(0x24314f) },
       uACESIn: { value: ACES_IN.clone().invert() },
@@ -184,7 +186,7 @@ export class OceanEnvironment {
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }`,
       fragmentShader: /* glsl */`
-        uniform sampler2D tPhoto; uniform float uExposure, uHalf, uK, uHorizon, uCenter;
+        uniform sampler2D tPhoto; uniform float uExposure, uHalf, uK, uHorizon, uCenter, uArc;
         uniform vec2 uSize; uniform vec3 uZenith, uSea; uniform mat3 uACESIn, uACESOutInv;
         varying vec3 vDir;
         float invFit(float y) {
@@ -206,13 +208,17 @@ export class OceanEnvironment {
         }
         void main() {
           vec3 d = normalize(vDir);
-          float az = atan(d.z, d.x) - uCenter;
+          float az = mod(atan(d.z, d.x) - uCenter + 3.14159265, 6.2831853) - 3.14159265;   // [-π, π]
+          // 雪山只在正面半圈：靠近两端时山稍微变矮、隐入远处的雾气里，另一半只有海平面和天空
+          float fade = smoothstep(uArc + 0.1, uArc - 0.5, abs(az));
+          float hgt = mix(0.6, 1.0, fade);
           float seg = 2.0 * uHalf;
           float n = floor((az + uHalf) / seg);
           float a = az - n * seg;                                  // 本份照片内的方位角 [-half, half]
           float u = 0.5 + 0.5 * tan(a) / tan(uHalf);
           if (mod(n, 2.0) > 0.5) u = 1.0 - u;                      // 镜像那一份
           float rows = d.y / max(length(d.xz), 1e-4) / cos(a) / uK; // 地平线以上多少像素
+          rows /= hgt;                                             // 山变矮：同样的仰角对应照片里更高的位置
           float v = (uHorizon - rows) / uSize.y;                   // 0 = 照片顶边，1 = 底边
           // 贴图默认 flipY：纹理坐标 y = 1 是照片顶边
           vec3 photo = texture2D(tPhoto, vec2(u, 1.0 - clamp(v, 0.0, 1.0))).rgb;
@@ -224,12 +230,17 @@ export class OceanEnvironment {
           float elTop = atan(uHorizon * uK);                         // 天空渐变从照片顶边的仰角开始（与方位无关）
           float vSky = (uHorizon - d.y / max(length(d.xz), 1e-4) / uK) / uSize.y;   // 只随仰角变化
           vec3 sky = vSky < 0.0 ? mix(rowSky(0.0), uZenith, smoothstep(0.0, 1.2, el - elTop)) : rowSky(vSky);
+          // 没有山的方向：照片顶边以下的天空一直延伸到海平线，越近地平线越淡
+          vec3 haze = mix(rowSky(0.0), vec3(0.8, 0.85, 0.92), 0.55);
+          vec3 openSky = vSky < 0.0 ? sky : mix(haze, rowSky(0.0), smoothstep(0.0, elTop, max(el, 0.0)));
           // 照片里的天空像素（与同一行的平均天空色接近）换成平均天空，去掉暗角造成的接缝；
           // 山体与天空差别大，保留照片本身。远处淡蓝的山（照片下部）一律保留。
           float diff = length(photo - rowSky(v));
           float keep = max(smoothstep(0.025, 0.08, diff), smoothstep(0.7, 0.8, v));
           vec3 col = v < 0.0 ? sky : mix(sky, photo, keep);
           if (v > 1.0) col = mix(bottom, uSea, smoothstep(1.0, 1.8, v));
+          vec3 open = el >= 0.0 ? openSky : mix(haze, uSea, smoothstep(0.0, 0.02, -el));
+          col = mix(open, col, fade);
           gl_FragColor = vec4(inverseACES(col), 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -546,8 +557,10 @@ export class OceanEnvironment {
   clearWaves() { for (const s of this.waveSrc) s.set(0, 0, -100, 0); }
 
   // 传入身体上的跟踪点（世界坐标），用于出入水的浪花和出水后身上往下淌的水
-  track(points, dt) {
-    if (this.enabled) this.splash.track(points, dt);
+  // upper（可选）：points 中上半身（头、颈椎、胸椎）的下标，用来判断“上半身已落水”
+  // fins（可选）：points 中胸鳍的下标
+  track(points, dt, upper, fins) {
+    if (this.enabled) this.splash.track(points, dt, upper, fins);
   }
 
   resetTracking() { this.splash.resetTracking(); }
@@ -696,8 +709,8 @@ export class OceanEnvironment {
           vec2 wob = vec2(sin(P.x * 40.0 + uTime * 3.0), cos(P.z * 37.0 - uTime * 2.6)) * 0.004 * near;
           // 水线以上一小段还挂着往下淌的水膜
           float film = smoothstep(0.09, 0.0, s) * step(0.0, s);
-          vec2 drip = vec2(0.0, sin(P.x * 23.0 + P.z * 19.0) * 0.006 + sin(P.x * 61.0 - uTime) * 0.003) * film;
-          vec3 above = texture2D(tAbove, vUv + wob + drip).rgb;
+          // 水线以上的画面不做扭曲：远处的雪山（背景照片）不能随波浪变形
+          vec3 above = texture2D(tAbove, vUv).rgb;
           // 水线上方看到的近处海面：掠射角下反光过于均匀，补上细碎波纹的明暗和一点海水的颜色
           vec3 C = uCamWorld[3].xyz, D = normalize(P - C);
           if (D.y < -0.002 && C.y > -0.5) {
@@ -841,6 +854,9 @@ class Splash {
       this.object.add(m);
     }
     this.nextFoam = 0;
+    this.fins = new Set();
+    this.entries = new Map();       // 正在入水的点：i → 入水位置、速度、已放出的水花数
+    this.upperIn = false;
     this.prev = new Map();
     this.exitAge = new Map();
   }
@@ -861,44 +877,94 @@ class Splash {
     m.visible = true;
   }
 
-  // 身体某点穿过海面：vy > 0 出水，vy < 0 入水
-  crossing(p, vy) {
-    const s = Math.abs(vy), entering = vy < 0;
-    // 水滴：出水时贴着身体往上冲成水幕；入水时向外溅开成水冠
-    const nd = Math.min(70, Math.floor(s * 5));
-    for (let k = 0; k < nd; k++) {
+  // 水滴：出水时贴着身体往上冲成水幕；入水时向外溅开成水冠
+  drops(x, z, s, entering, n) {
+    for (let k = 0; k < n; k++) {
       const a = Math.random() * Math.PI * 2, rr = 0.8 + Math.random() * 1.2;
       const out = entering ? 1.5 + Math.random() * 4.5 : 0.2 + Math.random() * 1.3;
       const up = entering ? s * (0.25 + Math.random() * 0.8) + 1.5 : s * (0.55 + Math.random() * 0.5);
-      this.spawn(p.x + Math.cos(a) * rr, 0.05, p.z + Math.sin(a) * rr,
+      this.spawn(x + Math.cos(a) * rr, 0.05, z + Math.sin(a) * rr,
         Math.cos(a) * out, up, Math.sin(a) * out,
         0.03 + Math.random() * 0.09, 0.6, 0, 3);
     }
-    // 水雾：大而淡，慢慢散开
-    const nm = Math.min(10, Math.floor(s * 1.0));
-    for (let k = 0; k < nm; k++) {
+  }
+
+  // 水雾：大而淡，慢慢散开
+  mist(x, z, s, n) {
+    for (let k = 0; k < n; k++) {
       const a = Math.random() * Math.PI * 2, rr = Math.random() * 1.8;
-      this.spawn(p.x + Math.cos(a) * rr, 0.3 + Math.random() * 1.5, p.z + Math.sin(a) * rr,
+      this.spawn(x + Math.cos(a) * rr, 0.3 + Math.random() * 1.5, z + Math.sin(a) * rr,
         Math.cos(a) * (0.4 + Math.random()), 0.5 + s * Math.random() * 0.3, Math.sin(a) * (0.4 + Math.random()),
         1.2 + Math.random() * 1.8, 0.13, 1, 2.5 + Math.random() * 2.5, 1.0 + Math.random() * 1.6, 0.9, -0.3);
     }
-    // 入水带进去的气泡：在水下上浮
+  }
+
+  // 身体第 i 个点穿过海面：vy > 0 出水，vy < 0 入水
+  crossing(p, vy, i) {
+    const s = Math.abs(vy), entering = vy < 0;
     if (entering) {
-      const nb = Math.min(40, Math.floor(s * 4));
-      for (let k = 0; k < nb; k++) {
-        const a = Math.random() * Math.PI * 2, rr = Math.random() * 2;
-        this.spawn(p.x + Math.cos(a) * rr, -0.3 - Math.random() * 3.5, p.z + Math.sin(a) * rr,
-          (Math.random() - 0.5) * 0.4, 0.2 + Math.random() * 0.4, (Math.random() - 0.5) * 0.4,
-          0.03 + Math.random() * 0.08, 0.7, 0, 4 + Math.random() * 3, 0, 1.2, 1.2);
-      }
+      // 入水：水花不在穿过水面的一瞬间全部放出，而是随这个点没入的深度逐渐放出（见 entryUpdate）
+      // 胸鳍：薄而宽，拍进水里也会溅起水花；气泡不等上半身，入水就开始冒
+      // 背部平拍落水时各点的竖直速度不大，但整片背部砸进水里水花很多：按至少 5 米/秒算水花的量
+      const fin = this.fins.has(i), amt = Math.max(s, fin ? 6 : 5);
+      this.entries.set(i, {
+        x: p.x, z: p.z, s: fin ? Math.max(s, 6) : s, fin, drop: 0, mist: 0, bub: 0, bubFrom: fin ? 0 : -1,
+        nDrop: Math.min(70, Math.floor(amt * 5)), nMist: Math.min(10, Math.floor(amt)),
+        nBub: fin ? Math.min(40, Math.floor(amt * 4)) : Math.min(60, Math.floor(amt * 8)),
+      });
+    } else {
+      this.drops(p.x, p.z, s, false, Math.min(70, Math.floor(s * 5)));
+      this.mist(p.x, p.z, s, Math.min(10, Math.floor(s * 1.0)));
     }
     if (s > 1.2) this.foam(p.x, p.z, 1.2 + s * 0.35);
     // 激起的浪：出水把水顶起，入水砸出凹坑
     this.env.waveImpulse(p.x, p.z, (entering ? -1 : 1) * Math.min(0.12, s * 0.014));
   }
 
-  track(points, dt) {
+  // 入水后的各个点：按没入的深度逐渐放出水面上的水花和水下的气泡。
+  // 身体各点入水有先后，所以水花也按入水的顺序一处接一处地出现。
+  entryUpdate(points, dt) {
+    for (const [i, e] of this.entries) {
+      const p = points[i], depth = -p.y;
+      if (depth < -0.05) { this.entries.delete(i); continue; }      // 又出水了
+      // 水冠和水雾：没入 0 → 0.6 米的过程中放完（集中成一圈水冠）；胸鳍 1 米内放完
+      const f = THREE.MathUtils.clamp(depth / (e.fin ? 1.0 : 0.6), 0, 1);
+      const nd = Math.floor(e.nDrop * f), nm = Math.floor(e.nMist * f);
+      if (nd > e.drop) { this.drops(e.x, e.z, e.s, true, nd - e.drop); e.drop = nd; }
+      if (nm > e.mist) { this.mist(e.x, e.z, e.s, nm - e.mist); e.mist = nm; }
+      // 气泡：上半身落水之后才开始，随下沉逐渐放出，
+      // 身体的气泡在入水处周围上浮（身体拖下去的空气、背上翻起的白水）
+      // 胸鳍的点入水就开始（鳍拍进水里卷进去的空气）
+      if (!this.upperIn && !e.fin) continue;
+      if (e.bubFrom < 0) { e.bubFrom = depth; e.bt = 0; }
+      e.bt = (e.bt ?? 0) + dt;
+      // 再下沉 2 米（胸鳍 1 米）或开始后 0.6 秒，哪个先到就放完：背部平躺着下沉得慢，也要很快冒出一大团
+      const nb = Math.floor(e.nBub * THREE.MathUtils.clamp(Math.max((depth - e.bubFrom) / (e.fin ? 1.0 : 2.0), e.bt / 0.6), 0, 1));
+      for (; e.bub < nb; e.bub++) {
+        // 围绕已经入水的这一段身体：水平方向在它周围（身体 1.6 米、胸鳍 0.8 米内，能从身体两侧露出来），
+        // 竖直方向从水下 0.3 米到它当前的深度再往下一点——还没入水的地方不出现气泡
+        const a = Math.random() * Math.PI * 2, rr = (0.3 + 0.7 * Math.random()) * (e.fin ? 0.8 : 1.6);
+        const x = p.x + Math.cos(a) * rr, z = p.z + Math.sin(a) * rr;
+        const y = -0.3 - Math.random() * Math.max(0.3, depth + 0.3);
+        this.spawn(x, y, z,
+          (Math.random() - 0.5) * 0.4, 0.2 + Math.random() * 0.4, (Math.random() - 0.5) * 0.4,
+          (e.fin ? 0.05 : 0.03) + Math.random() * 0.08, 0.7, 0, 4 + Math.random() * 3, 0, 1.2, 1.2);
+      }
+      if (e.drop >= e.nDrop && e.bub >= e.nBub) this.entries.delete(i);
+    }
+  }
+
+  // upper：points 中属于上半身（头、颈椎、胸椎）的下标；不传则不等上半身，入水后直接放出气泡
+  // fins：points 中属于胸鳍的下标（胸鳍先入水时，围绕胸鳍先产生水花和气泡）
+  track(points, dt, upper, fins) {
     if (dt <= 0) return;
+    if (fins && this.finsSrc !== fins) { this.finsSrc = fins; this.fins = new Set(fins); }
+    // 上半身八成以上没入水中（低于 -0.3 米）才算“上半身落水”；大部分回到水面以上再复位
+    if (upper && upper.length) {
+      const frac = upper.reduce((n, i) => n + (points[i].y < -0.3 ? 1 : 0), 0) / upper.length;
+      if (frac >= 0.8) this.upperIn = true;
+      else if (frac < 0.2) this.upperIn = false;
+    } else this.upperIn = true;
     // 贴着海面快速游动的身体会把水顶起（尾迹上涌），每 0.3 秒取最快的一个点
     this.wakeTimer = (this.wakeTimer ?? 0) + dt;
     if (this.wakeTimer > 0.3) {
@@ -917,7 +983,7 @@ class Splash {
       if (prev) {
         const vy = (p.y - prev.y) / dt;
         if ((prev.y > 0) !== (p.y > 0)) {
-          this.crossing(p, vy);
+          this.crossing(p, vy, i);
           if (vy > 0) this.exitAge.set(i, 0);
         }
         // 刚出水的身体往下淌水
@@ -937,9 +1003,10 @@ class Splash {
         prev.copy(p);
       } else this.prev.set(i, p.clone());
     });
+    this.entryUpdate(points, dt);
   }
 
-  resetTracking() { this.prev.clear(); this.exitAge.clear(); }
+  resetTracking() { this.prev.clear(); this.exitAge.clear(); this.entries.clear(); this.upperIn = false; }
 
   clear() {
     this.life.fill(0); this.pos.fill(-1e6);

@@ -190,6 +190,19 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
     }
   });
 
+  // 头部只有一根头骨，骨骼原点在头的后端：沿头骨到吻端（骨骼的 tail）再取几个点，
+  // 让头部入水时整个头周围都有水花。点固定在头骨上，跟着头骨动
+  headSamples.length = 0;
+  if (byName.skull) {
+    const sk = byName.skull, S = sk.getWorldPosition(new THREE.Vector3());
+    const T = new THREE.Vector3(...sk.userData.tail).applyMatrix4(model.matrixWorld);
+    for (const [f, w] of [[0.3, 0.9], [0.6, 0.7], [0.9, 0.35]]) {
+      for (const lat of [-w, 0, w]) {
+        const world = S.clone().lerp(T, f).add(new THREE.Vector3(lat, 0, 0));
+        headSamples.push({ bone: sk, local: sk.worldToLocal(world) });
+      }
+    }
+  }
   buildSkeletonView();
   buildLegend();
   restPlacement = model.position.clone();
@@ -396,7 +409,8 @@ const ocean = new OceanEnvironment({ renderer, scene, camera, sun, base: '.' });
 // 跟踪身体上的点：用于出入水的浪花和出水后身上的流水
 const tracked = () => bones.filter((b) => b.userData.deform && (b.userData.group === 'skull' ||
   /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[2345]_\d_/.test(b.name)));
-let trackList = null, trackPts = null, lastTime = 0;
+let trackList = null, trackPts = null, trackUpper = null, trackFins = null, lastTime = 0;
+const headSamples = [];   // 头部的附加跟踪点 { bone, local }
 const VIEWS = {
   boat:  { pos: [34, 3, 6],    target: [0, -1, 1] },
   half:  { pos: [28, 0.04, 11], target: [0, 0.6, 0] },
@@ -507,11 +521,16 @@ function updateBreach(dt) {
   lastTime = breachAction.time;
   if (breach.playing) {
     trackList ??= tracked();
-    trackPts ??= trackList.map(() => new THREE.Vector3());
+    trackPts ??= trackList.concat(headSamples).map(() => new THREE.Vector3());
+    trackUpper ??= trackList.map((b, i) => (b.userData.group === 'skull' || /^(C1|T\d+)$/.test(b.name) ? i : -1)).filter((i) => i >= 0)
+      .concat(headSamples.map((h, k) => trackList.length + k));
+    trackFins ??= trackList.map((b, i) => (/^(humerus|carpus)_|^digit/.test(b.name) ? i : -1)).filter((i) => i >= 0);
     trackList.forEach((b, i) => b.getWorldPosition(trackPts[i]));
-    ocean.track(trackPts, step);
+    headSamples.forEach((h, k) => trackPts[trackList.length + k].copy(h.local).applyMatrix4(h.bone.matrixWorld));
+    ocean.track(trackPts, step, trackUpper, trackFins);
   } else ocean.resetTracking();
-  ocean.update(dt);
+  // 海面、跃身激起的浪、水花和气泡都按播放速度走（慢放时一起慢下来）
+  ocean.update(dt * +$('o-rate').value);
 }
 
 // 镜头贴近海面（半水半空，水线在画面中部）时，鼠标操作变慢，便于把水线停在想要的位置。
