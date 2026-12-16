@@ -9,6 +9,7 @@
 //   每帧：ocean.track(points, dt)（可选，传入身体上的跟踪点，用于出入水浪花和身上流水）
 //         ocean.update(dt)
 //         ocean.render()            // 代替 renderer.render(scene, camera)
+//   一天中的时刻：ocean.setTimeOfDay(hour)（0–24，当地太阳时），太阳、月亮、天空、海面、水下随之变化，见 env/daylight.js
 //
 // 半水半空镜头：相机贴近海面时，分别渲染水上和水下两张画面，再按“镜头前的防水罩”
 // 与起伏的水面相交的位置合成，水线随波浪起伏、随相机倾斜，并带一条水膜（暗线 + 亮边）。
@@ -18,9 +19,8 @@
 // 焦散、光束、浪花为程序生成。
 import * as THREE from 'three';
 import { Water } from 'three/addons/objects/Water.js';
+import { DEFAULT_HOUR, lightState } from './daylight.js';
 
-const SUN_ELEVATION = 22;       // 太阳高度角（度）
-const SUN_AZIMUTH = 215;        // 方位角（度）
 const EXPOSURE_ABOVE = 0.46, EXPOSURE_BELOW = 0.52;
 const ENV_ABOVE = 4.0;          // 水上环境光强度（照片背景比原来的程序天空暗，需要放大）
 
@@ -51,6 +51,13 @@ const UW_SHALLOW = new THREE.Color(0x1a6e98);    // 水下近海面的雾色
 const UW_DEEP = new THREE.Color(0x03243a);       // 水下深处的雾色
 const PORT_DIST = 1.5;          // 半水半空：假想防水罩到镜头的距离（米），决定水线能出现的相机高度范围
 const PORT_WAVE = 0.12;         // 防水罩处水面起伏的最大幅度（米）
+// 白天（默认时刻）的颜色：其它时刻按 daylight.js 给出的比例换算
+const DAY_SUN = new THREE.Color(0xfff1de);       // 阳光（平行光）
+const WATER_SUN = new THREE.Color(0xfff4e6);     // 海面高光
+const UW_SUN = new THREE.Color(0x9fd4ff);        // 水下的阳光
+const SNOW_COLOR = new THREE.Color(0xcfe6f2);
+const ENV_SEA = new THREE.Color(0x0b2a3a);
+const FOAM_COLOR = new THREE.Color(1.15, 1.2, 1.25);
 
 // ---- 跃身激起的浪：身体穿过海面时产生“波源”，每个波源有中心的隆起/凹坑（随后回弹振荡）
 //      和向外扩散的环形波列。波速按深水色散关系：ω² = g·k，波列前沿以群速度 ω/(2k) 推进，
@@ -110,15 +117,23 @@ function makeSurfaceGeometry() {
 }
 
 export class OceanEnvironment {
-  constructor({ renderer, scene, camera, sun, base = '.' }) {
+  // hemi（可选）：场景里的半球光，开启海洋环境时随天色变暗，关闭时恢复
+  constructor({ renderer, scene, camera, sun, hemi = null, base = '.' }) {
     this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
     this.sun = sun;
+    this.hemi = hemi;
     this.enabled = false;
     this.time = 0;
-    this.sunDir = new THREE.Vector3().setFromSphericalCoords(1,
-      THREE.MathUtils.degToRad(90 - SUN_ELEVATION), THREE.MathUtils.degToRad(SUN_AZIMUTH));
+    // 一天中的时刻：主光（太阳或月亮）方向 sunDir 随时刻原地更新，各材质直接引用它
+    this.hour = DEFAULT_HOUR;
+    this.state = lightState(DEFAULT_HOUR);
+    this.sunDir = this.state.keyDir;
+    this.haze = HAZE.clone();                // 远处海面 / 雾的颜色（随天色变化）
+    this.lightRel = new THREE.Color(1, 1, 1); // 不受光照计算的东西（浪花、泡沫等）相对白天的亮度
+    this.uwShallow = UW_SHALLOW.clone();
+    this.uwDeep = UW_DEEP.clone();
 
     this.root = new THREE.Group();
     this.root.name = 'ocean-environment';
@@ -135,6 +150,7 @@ export class OceanEnvironment {
       uOceanOn: { value: 0 },
       uWaterColor: { value: UW_SHALLOW.clone() },
       uCaustic: { value: 1.0 },
+      uLight: { value: this.lightRel },
     };
 
     // 跃身激起的浪（所有海面相关材质共用）
@@ -152,12 +168,15 @@ export class OceanEnvironment {
     this.splash = new Splash(this);
     this.root.add(this.splash.object);
     this.envMap = null;                      // 照片加载完成后生成（见 _buildBackdrop）
+    this._applyLight();
   }
 
   // ---------------------------------------------------------------- 天空与远处雪山（真实照片）
   // 照片是一张普通透视照片（Hasselblad X-Pan 全景相机），不是 360° 全景。
   // 在一个跟随相机的大球内侧按透视关系贴上：每 60° 一份，正向、镜像交替共 6 份，接缝处像素一致；
   // 照片顶边以上用照片顶部的天空颜色过渡到天顶，海岸线以下过渡成海水颜色（实际被海面挡住）。
+  // 昼夜：照片（白天拍的）按天空亮度和色调调暗、变色；山和天空分开调色（照片里和平均天空色差别大的
+  // 像素算作山），再加上太阳一侧地平线的霞光、日轮、月亮和星星——日月星辰被山挡住。
   _buildBackdrop(base) {
     const tex = new THREE.TextureLoader().load(`${base}/${PANO.url}`, () => this._buildEnvMap());
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -176,6 +195,13 @@ export class OceanEnvironment {
       uSea: { value: new THREE.Color(0x24314f) },
       uACESIn: { value: ACES_IN.clone().invert() },
       uACESOutInv: { value: ACES_OUT.clone().invert() },
+      // 昼夜（见 _applyLight）
+      uTime: this.uniforms.uTime,
+      uSkyK: { value: 1 }, uDesat: { value: 0 }, uStars: { value: 0 }, uMoonVis: { value: 0 },
+      uDiscs: { value: 1 },                                      // 生成环境光照时不画日月星辰
+      uTintLand: { value: new THREE.Color(1, 1, 1) }, uTintSky: { value: new THREE.Color(1, 1, 1) },
+      uGlow: { value: new THREE.Color(0, 0, 0) }, uSunCol: { value: new THREE.Color(1, 1, 1) },
+      uSunDir: { value: this.state.sunDir }, uMoonDir: { value: this.state.moonDir },
     };
     const mat = new THREE.ShaderMaterial({
       uniforms: this.backdropUniforms,
@@ -188,7 +214,21 @@ export class OceanEnvironment {
       fragmentShader: /* glsl */`
         uniform sampler2D tPhoto; uniform float uExposure, uHalf, uK, uHorizon, uCenter, uArc;
         uniform vec2 uSize; uniform vec3 uZenith, uSea; uniform mat3 uACESIn, uACESOutInv;
+        uniform float uTime, uSkyK, uDesat, uStars, uMoonVis, uDiscs;
+        uniform vec3 uTintLand, uTintSky, uGlow, uSunCol, uSunDir, uMoonDir;
         varying vec3 vDir;
+        float hash3(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+        // 星星：把方向放大后落在哪个立方格里，少数格子里有一颗星（位置、亮度、颜色随机），轻微闪烁
+        vec3 starField(vec3 d) {
+          vec3 p = d * 420.0, c = floor(p);
+          float h = hash3(c);
+          if (h < 0.99) return vec3(0.0);
+          vec3 o = vec3(hash3(c + 17.1), hash3(c + 41.7), hash3(c + 73.3)) * 0.5 + 0.25;
+          float r = length(p - c - o);
+          float b = 0.08 + pow((h - 0.99) / 0.01, 4.0);           // 暗星多、亮星少
+          float tw = 0.7 + 0.3 * sin(uTime * (2.0 + 3.0 * fract(h * 91.7)) + h * 600.0);
+          return mix(vec3(0.8, 0.86, 1.0), vec3(1.0, 0.88, 0.72), fract(h * 37.3)) * b * tw * smoothstep(0.4, 0.05, r);
+        }
         float invFit(float y) {
           y = clamp(y, 0.0, 0.995);
           float A = 1.0 - 0.983729 * y, B = 0.0245786 - 0.432951 * y, C = -(0.000090537 + 0.238081 * y);
@@ -208,6 +248,7 @@ export class OceanEnvironment {
         }
         void main() {
           vec3 d = normalize(vDir);
+          d.x += length(d.xz) < 1e-5 ? 1e-5 : 0.0;                 // 正上/正下方：atan(0, 0) 没有定义（会得到 NaN）
           float az = mod(atan(d.z, d.x) - uCenter + 3.14159265, 6.2831853) - 3.14159265;   // [-π, π]
           // 雪山只在正面半圈：靠近两端时山稍微变矮、隐入远处的雾气里，另一半只有海平面和天空
           float fade = smoothstep(uArc + 0.1, uArc - 0.5, abs(az));
@@ -241,7 +282,33 @@ export class OceanEnvironment {
           if (v > 1.0) col = mix(bottom, uSea, smoothstep(1.0, 1.8, v));
           vec3 open = el >= 0.0 ? openSky : mix(haze, uSea, smoothstep(0.0, 0.02, -el));
           col = mix(open, col, fade);
-          gl_FragColor = vec4(inverseACES(col), 1.0);
+          // ---- 昼夜：land = 1 是山和海，0 是天空
+          float land = mix(el >= 0.0 ? 0.0 : 1.0, v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : keep), fade);
+          vec3 rad = inverseACES(col);
+          rad = mix(rad, vec3(dot(rad, vec3(0.2126, 0.7152, 0.0722))), uDesat) * uSkyK * mix(uTintSky, uTintLand, land);
+          float skyW = (1.0 - land) * smoothstep(-0.003, 0.003, el);
+          // 太阳一侧地平线上的霞光：先把那里的天空（和远处的雾气、淡山）染成霞光的颜色，再加亮
+          vec2 hd = normalize(d.xz + 1e-6), sd = normalize(uSunDir.xz + 1e-6);
+          float toward = clamp(0.5 + 0.5 * dot(hd, sd), 0.0, 1.0), e0 = max(el, 0.0);
+          float g = pow(toward, 12.0) * exp(-e0 / 0.1) + 0.35 * pow(toward, 3.0) * exp(-e0 / 0.3);
+          vec3 hue = uGlow / max(uGlow.r, 1e-3);
+          float gw = clamp(uGlow.r * 0.3 * g, 0.0, 1.0) * (skyW + 0.5 * land * step(0.0, el));
+          rad = mix(rad, rad * hue * 1.5, gw) + uGlow * uSkyK * g * skyW * 0.5;
+          // 日轮（视半径约 0.27°）和光晕
+          float cs = length(d - uSunDir);
+          rad += uSunCol * (smoothstep(0.0056, 0.0046, cs) * 40.0 + exp(-cs / 0.02) * 1.2 + exp(-cs / 0.08) * 0.1) * skyW * uDiscs;
+          // 满月：圆盘上几块暗色的“月海”，周围一圈淡淡的光晕
+          vec3 md = d - uMoonDir;
+          float cm = length(md);
+          vec3 t1 = normalize(cross(uMoonDir, vec3(0.0, 1.0, 0.0))), t2 = cross(t1, uMoonDir);
+          vec2 q = vec2(dot(md, t1), dot(md, t2)) / 0.0047;
+          float mare = 0.35 * smoothstep(0.38, 0.2, length(q - vec2(-0.25, 0.22))) + 0.3 * smoothstep(0.3, 0.14, length(q - vec2(0.22, 0.3)))
+                     + 0.25 * smoothstep(0.26, 0.1, length(q - vec2(0.05, -0.32)));
+          rad += uMoonVis * (vec3(0.95, 0.96, 1.0) * smoothstep(0.0054, 0.0046, cm) * 0.6 * (1.0 - mare)
+                            + vec3(0.6, 0.7, 1.0) * (exp(-cm / 0.03) * 0.02 + exp(-cm / 0.25) * 0.004)) * skyW * uDiscs;
+          // 星星：天黑以后出现，月亮附近和地平线附近看不见
+          rad += starField(d) * 0.1 * uStars * skyW * uDiscs * smoothstep(0.0, 0.1, el) * (1.0 - 0.85 * uMoonVis * exp(-cm / 0.35));
+          gl_FragColor = vec4(rad, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`,
@@ -262,8 +329,8 @@ export class OceanEnvironment {
       textureWidth: 1024, textureHeight: 1024,
       waterNormals: this.normals,
       sunDirection: this.sunDir.clone(),
-      sunColor: 0xfff4e6,
-      waterColor: WATER_COLOR,
+      sunColor: WATER_SUN,
+      waterColor: WATER_COLOR.clone(),
       distortionScale: 2.2,
       fog: true,
       alpha: 0.94,
@@ -271,8 +338,13 @@ export class OceanEnvironment {
     water.rotation.x = -Math.PI / 2;
     water.material.transparent = true;
     water.material.uniforms.size.value = 1.6;
+    // 倒影贴图用半精度浮点：夜里亮度很低，8 位贴图会量化出成块的偏色
+    water.material.uniforms.mirrorSampler.value.type = THREE.HalfFloatType;
     // 跃身激起的浪：顶点上下起伏，法线叠加波面斜率，陡的浪尖稍微泛白
     Object.assign(water.material.uniforms, this.waveUniforms);
+    // 昼夜：uAmbient 是天空亮度（原来固定的 0.1 底色随之变暗），
+    // uGlint：太阳低或月夜时，日/月在海面上的那条闪光带（白天为 0，与原来一样）
+    Object.assign(water.material.uniforms, { uAmbient: { value: new THREE.Color(1, 1, 1) }, uGlint: { value: 0 } });
     water.material.vertexShader = water.material.vertexShader
       .replace('void main() {', WAVE_GLSL + '\nvarying vec2 vWaveGrad;\nvoid main() {')
       .replace(/mirrorCoord = modelMatrix \* vec4\( position, 1\.0 \);\s*worldPosition = mirrorCoord\.xyzw;\s*mirrorCoord = textureMatrix \* mirrorCoord;\s*vec4 mvPosition =\s*modelViewMatrix \* vec4\( position, 1\.0 \);/,
@@ -282,7 +354,12 @@ export class OceanEnvironment {
          mirrorCoord = textureMatrix * worldPosition;
          vec4 mvPosition = viewMatrix * worldPosition;`);
     water.material.fragmentShader = water.material.fragmentShader
-      .replace('void main() {', 'varying vec2 vWaveGrad;\nvoid main() {')
+      .replace('void main() {', 'varying vec2 vWaveGrad;\nuniform vec3 uAmbient; uniform float uGlint;\nvoid main() {')
+      // 倒影亮度仍然限制在 1 以内（与原来的 8 位贴图一致，白天画面不变）
+      .replace('vec3 reflectionSample = vec3( texture2D( mirrorSampler, mirrorCoord.xy / mirrorCoord.w + distortion ) );',
+        'vec3 reflectionSample = min( texture2D( mirrorSampler, mirrorCoord.xy / mirrorCoord.w + distortion ).rgb, vec3( 1.0 ) );')
+      .replace('( vec3( 0.1 ) + reflectionSample * 0.9 + reflectionSample * specularLight )',
+        '( uAmbient * 0.1 + reflectionSample * 0.9 + reflectionSample * specularLight + specularLight * uGlint )')
       .replace('vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) );',
         'vec3 surfaceNormal = normalize( noise.xzy * vec3( 1.5, 1.0, 1.5 ) + vec3( -vWaveGrad.x, 0.0, -vWaveGrad.y ) * 2.5 );')
       // 倒影按波面斜率扭曲：浪的起伏主要就是靠倒影的变形看出来的
@@ -291,6 +368,7 @@ export class OceanEnvironment {
       .replace('vec3 outgoingLight = albedo;',
         'vec3 outgoingLight = mix( albedo, vec3( 0.75, 0.8, 0.85 ), 0.55 * smoothstep( 0.35, 0.8, length( vWaveGrad ) ) );');
     if (!water.material.vertexShader.includes('breachWave( worldPosition.xz )')) console.warn('ocean: Water.js 顶点着色器未能打补丁');
+    if (!water.material.fragmentShader.includes('uAmbient * 0.1') || !water.material.fragmentShader.includes('min( texture2D( mirrorSampler')) console.warn('ocean: Water.js 片元着色器未能打补丁（昼夜）');
     water.renderOrder = 1;
     this.water = water;
     this.root.add(water);
@@ -304,6 +382,7 @@ export class OceanEnvironment {
     //   出不去的地方发生全反射，映出下面深蓝的海水；太阳经波面折射形成闪烁的亮点。
     this.uwFog = { color: UW_SHALLOW.clone(), density: 0.019 };
     this.fogAbove = new THREE.FogExp2(HAZE, 0.00007);
+    this.fogAbove.color = this.haze;
     this.fogBelow = new THREE.FogExp2(0xffffff, this.uwFog.density);
     this.fogBelow.color = this.uwFog.color;          // 与水下各材质共用同一个颜色对象
     const surf = new THREE.Mesh(this.surfaceGeometry, new THREE.ShaderMaterial({
@@ -311,7 +390,8 @@ export class OceanEnvironment {
         ...this.waveUniforms,
         uTime: U.uTime, normalSampler: { value: this.normals },
         uFogColor: { value: this.uwFog.color }, uFogDensity: { value: this.uwFog.density },
-        uDeep: { value: UW_DEEP }, uSun: { value: this.sunDir },
+        uDeep: { value: this.uwDeep }, uSun: { value: this.sunDir },
+        uSkyCol: { value: new THREE.Color(1, 1, 1) }, uSunCol: { value: new THREE.Color(1.0, 0.96, 0.88) },
       },
       vertexShader: /* glsl */`
         ${WAVE_GLSL}
@@ -324,7 +404,7 @@ export class OceanEnvironment {
           gl_Position = projectionMatrix * viewMatrix * w;
         }`,
       fragmentShader: /* glsl */`
-        uniform float uTime; uniform sampler2D normalSampler; uniform vec3 uFogColor, uDeep, uSun; uniform float uFogDensity;
+        uniform float uTime; uniform sampler2D normalSampler; uniform vec3 uFogColor, uDeep, uSun, uSkyCol, uSunCol; uniform float uFogDensity;
         varying vec3 vWorld; varying vec2 vWaveGrad;
         vec2 tn(vec2 uv) { return texture2D(normalSampler, uv).rg * 2.0 - 1.0; }
         // 海面法线（朝上）：长涌浪 + 中等波 + 细碎波纹，各自朝不同方向移动
@@ -349,9 +429,9 @@ export class OceanEnvironment {
           if (dot(T, T) > 0.0) {
             float cosT = max(dot(T, N), 0.0);
             float F = 0.02 + 0.98 * pow(1.0 - cosT, 5.0);         // 接近临界角时反射迅速增强
-            vec3 sky = mix(vec3(0.75, 0.92, 1.1), vec3(0.35, 0.62, 1.05), pow(max(T.y, 0.0), 0.5)) * 1.35;
+            vec3 sky = mix(vec3(0.75, 0.92, 1.1), vec3(0.35, 0.62, 1.05), pow(max(T.y, 0.0), 0.5)) * 1.35 * uSkyCol;
             float sunDot = max(dot(T, uSun), 0.0);
-            vec3 sun = vec3(1.0, 0.96, 0.88) * (pow(sunDot, 400.0) * 60.0 + pow(sunDot, 40.0) * 2.5);
+            vec3 sun = uSunCol * (pow(sunDot, 400.0) * 60.0 + pow(sunDot, 40.0) * 2.5);
             col = mix(sky + sun, refl, F);
           }
           // 水对光的吸收：距离越远越接近水色，远处与下方的水自然衔接，没有硬边
@@ -369,7 +449,7 @@ export class OceanEnvironment {
 
     // 水下背景：上亮下暗的渐变球，跟随相机
     const bg = new THREE.Mesh(new THREE.SphereGeometry(500, 32, 16), new THREE.ShaderMaterial({
-      uniforms: { uFogColor: { value: this.uwFog.color }, uDeep: { value: UW_DEEP } },
+      uniforms: { uFogColor: { value: this.uwFog.color }, uDeep: { value: this.uwDeep } },
       vertexShader: /* glsl */`varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
       fragmentShader: /* glsl */`
         uniform vec3 uFogColor; uniform vec3 uDeep; varying vec3 vDir;
@@ -388,7 +468,7 @@ export class OceanEnvironment {
 
     // 光束：从海面斜射下来的几道光（加法混合的竖直面片，始终朝向相机）
     const shaftMat = new THREE.ShaderMaterial({
-      uniforms: { uTime: U.uTime },
+      uniforms: { uTime: U.uTime, uShaft: { value: new THREE.Color(0.55, 0.85, 1.0).multiplyScalar(0.32) } },
       vertexShader: /* glsl */`
         varying vec2 vUv; varying vec3 vWorld;
         void main() {
@@ -398,7 +478,7 @@ export class OceanEnvironment {
           gl_Position = projectionMatrix * viewMatrix * w;
         }`,
       fragmentShader: /* glsl */`
-        uniform float uTime; varying vec2 vUv; varying vec3 vWorld;
+        uniform float uTime; uniform vec3 uShaft; varying vec2 vUv; varying vec3 vWorld;
         void main() {
           float fall = pow(vUv.y, 2.2);
           float flick = 0.65 + 0.35 * sin(uTime * 0.7 + vUv.x * 3.0);
@@ -408,10 +488,11 @@ export class OceanEnvironment {
           float fade = exp(-d * 0.045) * smoothstep(2.0, 7.0, d)  // 远处淡出（水的吸收），贴脸的也淡出
                      * smoothstep(1.0, 0.85, vUv.y)            // 顶端柔和
                      * pow(1.0 - abs(V.y), 2.0);               // 仰视/俯视时淡出，避免看到面片
-          gl_FragColor = vec4(vec3(0.55, 0.85, 1.0) * taper * fall * flick * fade * 0.32, 1.0);
+          gl_FragColor = vec4(uShaft * taper * fall * flick * fade, 1.0);
         }`,
       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
     });
+    this.shaftMaterial = shaftMat;
     this.shafts = [];
     for (let i = 0; i < 22; i++) {
       const w = 1 + Math.random() * 3.5, h = 26 + Math.random() * 22;
@@ -431,26 +512,41 @@ export class OceanEnvironment {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(p, 3));
     this.snow = new THREE.Points(g, new THREE.PointsMaterial({
-      color: 0xcfe6f2, size: 0.05, transparent: true, opacity: 0.55, depthWrite: false,
+      color: SNOW_COLOR.clone(), size: 0.05, transparent: true, opacity: 0.55, depthWrite: false,
     }));
     this.snow.frustumCulled = false;
     this.below.add(this.snow);
   }
 
   // ---------------------------------------------------------------- 环境光照（照片背景 → PMREM）
+  // 天色变化时重新生成（见 update：变化明显时才生成，最多每 0.3 秒一次）
   _buildEnvMap() {
-    const pm = new THREE.PMREMGenerator(this.renderer);
-    const s = new THREE.Scene();
+    if (!this.envScene) {
+      this.pmrem = new THREE.PMREMGenerator(this.renderer);
+      const s = this.envScene = new THREE.Scene();
+      s.add(new THREE.Mesh(new THREE.SphereGeometry(5000, 64, 32), this.backdropMaterial));
+      this.envSea = new THREE.MeshBasicMaterial({ color: ENV_SEA.clone() });
+      const sea = new THREE.Mesh(new THREE.CircleGeometry(4000, 32), this.envSea);
+      sea.rotation.x = -Math.PI / 2;
+      s.add(sea);
+    }
+    this.envSea.color.copy(ENV_SEA).multiply(this.state.ambient);
     this.backdropUniforms.uExposure.value = EXPOSURE_ABOVE;
-    s.add(new THREE.Mesh(new THREE.SphereGeometry(5000, 64, 32), this.backdropMaterial));
-    const sea = new THREE.Mesh(new THREE.CircleGeometry(4000, 32), new THREE.MeshBasicMaterial({ color: 0x0b2a3a }));
-    sea.rotation.x = -Math.PI / 2;
-    s.add(sea);
+    this.backdropUniforms.uDiscs.value = 0;
     const old = this.envMap;
-    this.envMap = pm.fromScene(s, 0.02, 0.1, 10000).texture;
-    pm.dispose();
+    this.envMap = this.pmrem.fromScene(this.envScene, 0.02, 0.1, 10000).texture;
+    this.backdropUniforms.uDiscs.value = 1;
     if (this.enabled) this.scene.environment = this.envMap;
     old?.dispose();
+    this.envKey = this._envKey();
+    this.envAt = performance.now();
+  }
+
+  // 环境光照依赖的天色参数，变化超过一定程度才重新生成
+  _envKey() {
+    const st = this.state, g = st.glow;
+    return [Math.log(st.skyK), st.tintLand.r, st.tintLand.g, st.tintLand.b, st.tintSky.r, st.tintSky.g, st.tintSky.b,
+      st.desat, g.r, g.g, g.b, st.sunDir.x * g.r, st.sunDir.z * g.r];
   }
 
   // ---------------------------------------------------------------- 鲸鱼皮肤：水下吸收 + 焦散
@@ -505,18 +601,15 @@ export class OceanEnvironment {
       background: s.background, fog: s.fog, environment: s.environment, envI: s.environmentIntensity,
       exposure: r.toneMappingExposure, near: c.near, far: c.far,
       sunPos: this.sun.position.clone(), sunColor: this.sun.color.clone(), sunI: this.sun.intensity,
+      hemiI: this.hemi?.intensity,
     };
     s.environment = this.envMap;
-    s.environmentIntensity = ENV_ABOVE;
-    r.toneMappingExposure = EXPOSURE_ABOVE;
     c.near = 0.3; c.far = 120000; c.updateProjectionMatrix();
-    this.sun.position.copy(this.sunDir).multiplyScalar(60);
-    this.sun.color.set(0xfff1de);
-    this.sun.intensity = 4.0;
     this.root.visible = true;
     this.uniforms.uOceanOn.value = 1;
     this._medium = null;
     this.split = false;
+    this._applyLight();
     this.update(0);
   }
 
@@ -528,6 +621,7 @@ export class OceanEnvironment {
     r.toneMappingExposure = v.exposure;
     c.near = v.near; c.far = v.far; c.updateProjectionMatrix();
     this.sun.position.copy(v.sunPos); this.sun.color.copy(v.sunColor); this.sun.intensity = v.sunI;
+    if (this.hemi) this.hemi.intensity = v.hemiI;
     this.root.visible = false;
     this.uniforms.uOceanOn.value = 0;
     this.splash.clear();
@@ -565,20 +659,72 @@ export class OceanEnvironment {
 
   resetTracking() { this.splash.resetTracking(); }
 
+  // ---------------------------------------------------------------- 一天中的时刻
+  // hour：0–24（当地太阳时），超出范围自动折回
+  setTimeOfDay(hour) {
+    this.hour = ((hour % 24) + 24) % 24;
+    lightState(this.hour, this.state);
+    this._applyLight();
+  }
+
+  // 把 this.state（daylight.js）换算到各材质、灯光、雾和曝光上。白天（默认时刻）各值与原来相同。
+  _applyLight() {
+    const st = this.state, c = this._c ??= new THREE.Color();
+    // 主光相对白天阳光的颜色和强度（每个通道分别算）
+    const direct = (this._direct ??= new THREE.Color()).copy(st.keyColor).multiplyScalar(st.keyI);
+    direct.r /= DAY_SUN.r; direct.g /= DAY_SUN.g; direct.b /= DAY_SUN.b;
+    this.lightRel.copy(st.ambient).add(direct).multiplyScalar(0.5);
+    const lum = this.lightRel.r * 0.2126 + this.lightRel.g * 0.7152 + this.lightRel.b * 0.0722;
+    // 天空和远处
+    const bu = this.backdropUniforms;
+    bu.uSkyK.value = st.skyK; bu.uDesat.value = st.desat; bu.uStars.value = st.stars; bu.uMoonVis.value = st.moonVis;
+    bu.uTintLand.value.copy(st.tintLand); bu.uTintSky.value.copy(st.tintSky); bu.uGlow.value.copy(st.glow);
+    bu.uSunCol.value.copy(st.sunColor).multiplyScalar(st.sunDisc);
+    this.haze.copy(HAZE).multiply(st.tintLand).multiplyScalar(st.skyK);
+    // 海面：反射的天空由镜面渲染自动得到；这里是高光、底色和海水颜色
+    const wu = this.water.material.uniforms;
+    wu.sunDirection.value.copy(st.keyDir);
+    wu.sunColor.value.copy(WATER_SUN).multiply(direct);
+    wu.waterColor.value.copy(WATER_COLOR).multiply(st.ambient);
+    wu.uAmbient.value.copy(st.ambient);
+    // 月光很弱（约为阳光的 2.5%），月光带要放大才能看出来
+    wu.uGlint.value = st.keyIsSun ? 3 * (1 - THREE.MathUtils.smoothstep(st.sunEl, 6, 20)) : 12;
+    // 水下：海水本身仍然是蓝的，只按亮度变暗（保留少量色调）
+    c.setRGB(lum, lum, lum).lerp(this.lightRel, 0.4);
+    this.uwShallow.copy(UW_SHALLOW).multiply(c);
+    this.uwDeep.copy(UW_DEEP).multiply(c);
+    const su = this.uwSurface.material.uniforms;
+    su.uSkyCol.value.copy(st.tintSky).multiplyScalar(st.skyK);
+    su.uSunCol.value.setRGB(1.0, 0.96, 0.88).multiply(direct);
+    this.shaftMaterial.uniforms.uShaft.value.setRGB(0.55, 0.85, 1.0).multiplyScalar(0.32).multiply(direct);
+    this.snow.material.color.copy(SNOW_COLOR).multiply(c);
+    this.uniforms.uCaustic.value = st.keyI;
+    for (const m of this.splash.foams) m.material.color.copy(FOAM_COLOR).multiply(this.lightRel);
+    if (this.enabled) {
+      if (this.hemi) this.hemi.intensity = this.saved.hemiI * (st.skyK + st.fill);
+      this.sun.position.copy(st.keyDir).multiplyScalar(60);
+      this._medium = null;
+      this._setMedium(this.camera.position.y < 0);
+    }
+  }
+
   // 切换“水上 / 水下”的渲染状态（雾、背景、曝光、光照、可见物体）
   _setMedium(under) {
     if (this._medium === under) return;
     this._medium = under;
+    const st = this.state;
     this.above.visible = !under;
     this.below.visible = under;
     this.water.visible = !under;
     this.scene.fog = under ? this.fogBelow : this.fogAbove;
-    this.scene.background = under ? this.uwFog.color : HAZE;
-    this.renderer.toneMappingExposure = under ? EXPOSURE_BELOW : EXPOSURE_ABOVE;
+    this.scene.background = under ? this.uwFog.color : this.haze;
+    // 天黑后曝光放大（相机/人眼的适应），见 daylight.js
+    this.renderer.toneMappingExposure = (under ? EXPOSURE_BELOW : EXPOSURE_ABOVE) * st.adapt;
     // 水下：环境光变弱变蓝，阳光被水吸收
     this.scene.environmentIntensity = under ? 0.45 : ENV_ABOVE;
-    this.sun.intensity = under ? 1.8 : 4.0;
-    this.sun.color.set(under ? 0x9fd4ff : 0xfff1de);
+    this.sun.intensity = (under ? 1.8 : 4.0) * st.keyI;
+    this.sun.color.copy(st.keyColor);
+    if (under) this.sun.color.multiply(UW_SUN).multiply(this._invDay ??= new THREE.Color(1 / DAY_SUN.r, 1 / DAY_SUN.g, 1 / DAY_SUN.b));
   }
 
   // 防水罩（镜头前 PORT_DIST 处的画面矩形）是否跨过水面：是则用半水半空合成
@@ -608,7 +754,7 @@ export class OceanEnvironment {
     if (under || this.split) {
       // 越深越暗
       const k = THREE.MathUtils.clamp(-cam.y / 45, 0, 1);
-      this.uwFog.color.copy(UW_SHALLOW).lerp(UW_DEEP, k);
+      this.uwFog.color.copy(this.uwShallow).lerp(this.uwDeep, k);
       this.uwBackground.position.copy(cam);
       for (const m of this.shafts) {
         const o = m.userData.off;
@@ -637,8 +783,13 @@ export class OceanEnvironment {
       // 背景球跟随相机，保持“无限远”
       this.backdrop.position.copy(cam);
     }
-    this.uniforms.uWaterColor.value.copy(under || this.split ? this.uwFog.color : UW_SHALLOW);
+    this.uniforms.uWaterColor.value.copy(under || this.split ? this.uwFog.color : this.uwShallow);
     this.splash.update(dt);
+    // 天色变化明显时重新生成环境光照
+    if (this.envMap && performance.now() - this.envAt > 300) {
+      const k = this._envKey();
+      if (k.some((x, i) => Math.abs(x - this.envKey[i]) > 0.02)) this._buildEnvMap();
+    }
   }
 
   // 每帧调用，代替 renderer.render(scene, camera)
@@ -680,11 +831,12 @@ export class OceanEnvironment {
         tAbove: { value: this.rtAbove.texture }, tBelow: { value: this.rtBelow.texture },
         uInvProj: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() },
         uTime: { value: 0 }, uPort: { value: PORT_DIST }, uBelowGain: { value: EXPOSURE_BELOW / EXPOSURE_ABOVE },
+        uLight: { value: this.lightRel },
         ...this.waveUniforms,
       },
       vertexShader: /* glsl */`varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
       fragmentShader: /* glsl */`
-        uniform sampler2D tAbove, tBelow; uniform mat4 uInvProj, uCamWorld; uniform float uTime, uPort, uBelowGain;
+        uniform sampler2D tAbove, tBelow; uniform mat4 uInvProj, uCamWorld; uniform float uTime, uPort, uBelowGain; uniform vec3 uLight;
         varying vec2 vUv;
         ${WAVE_GLSL}
         // 防水罩处的水面高度：几组不同方向、不同波长的波叠加，再加细碎波纹
@@ -720,16 +872,16 @@ export class OceanEnvironment {
             float rip = sin(dot(hit.xz, vec2(1.7, 0.5)) * 1.6 + uTime * 1.5 + 2.0 * sin(hit.z * 0.6 - uTime * 0.7))
                       + 0.6 * sin(dot(hit.xz, vec2(-0.6, 1.9)) * 2.3 - uTime * 1.9 + sin(hit.x * 0.9));
             above *= 1.0 + 0.10 * rip * k;
-            above = mix(above, vec3(0.035, 0.11, 0.15), 0.45 * k);
+            above = mix(above, vec3(0.035, 0.11, 0.15) * uLight, 0.45 * k);
           }
           vec3 below = texture2D(tBelow, vUv + wob * 1.5).rgb * uBelowGain;
           float w = max(fwidth(s), 1e-4);
           vec3 col = mix(below, above, smoothstep(-w, w, s));
           // 水线下方一条暗线（水面边缘全反射），上方一条细亮边（弯月面反光）
           col *= 1.0 - 0.6 * exp(-pow((s + 0.010) / 0.007, 2.0));
-          col += vec3(0.85, 0.92, 1.0) * 0.35 * exp(-pow((s - 0.003) / 0.0025, 2.0));
+          col += vec3(0.85, 0.92, 1.0) * uLight * 0.35 * exp(-pow((s - 0.003) / 0.0025, 2.0));
           // 水膜让水线上方稍微发灰发亮
-          col = mix(col, col * 0.9 + vec3(0.05, 0.07, 0.08), film * 0.5);
+          col = mix(col, col * 0.9 + vec3(0.05, 0.07, 0.08) * uLight, film * 0.5);
           gl_FragColor = vec4(col, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -773,7 +925,7 @@ class Splash {
     g.setAttribute('aSoft', new THREE.BufferAttribute(this.soft, 1));
     this.uScale = { value: 800 };
     this.points = new THREE.Points(g, new THREE.ShaderMaterial({
-      uniforms: { uScale: this.uScale },
+      uniforms: { uScale: this.uScale, uLight: env.uniforms.uLight },
       vertexShader: /* glsl */`
         attribute float aSize; attribute float aAlpha; attribute float aSoft;
         uniform float uScale;
@@ -789,12 +941,12 @@ class Splash {
           if ((cameraPosition.y < 0.0 && wy > 0.02) || (cameraPosition.y >= 0.0 && wy < -0.05)) gl_PointSize = 0.0;
         }`,
       fragmentShader: /* glsl */`
-        varying float vAlpha; varying float vSoft;
+        uniform vec3 uLight; varying float vAlpha; varying float vSoft;
         void main() {
           float r = length(gl_PointCoord - 0.5) * 2.0;
           if (r > 1.0) discard;
           float a = mix(1.0 - smoothstep(0.55, 1.0, r), pow(1.0 - r, 1.6), vSoft) * vAlpha;
-          vec3 col = mix(vec3(0.95, 1.0, 1.05), vec3(0.85, 0.9, 0.95), vSoft);
+          vec3 col = mix(vec3(0.95, 1.0, 1.05), vec3(0.85, 0.9, 0.95), vSoft) * uLight;
           gl_FragColor = vec4(col, a);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -889,13 +1041,13 @@ class Splash {
     }
   }
 
-  // 水雾：大而淡，慢慢散开
+  // 水雾：大而淡，慢慢散开（持续 0.75–1.5 秒）
   mist(x, z, s, n) {
     for (let k = 0; k < n; k++) {
       const a = Math.random() * Math.PI * 2, rr = Math.random() * 1.8;
       this.spawn(x + Math.cos(a) * rr, 0.3 + Math.random() * 1.5, z + Math.sin(a) * rr,
         Math.cos(a) * (0.4 + Math.random()), 0.5 + s * Math.random() * 0.3, Math.sin(a) * (0.4 + Math.random()),
-        1.2 + Math.random() * 1.8, 0.13, 1, 2.5 + Math.random() * 2.5, 1.0 + Math.random() * 1.6, 0.9, -0.3);
+        1.2 + Math.random() * 1.8, 0.13, 1, 0.75 + Math.random() * 0.75, 1.0 + Math.random() * 1.6, 0.9, -0.3);
     }
   }
 

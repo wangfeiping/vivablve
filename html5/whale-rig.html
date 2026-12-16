@@ -92,6 +92,13 @@
     </select></div>
   <div class="btns"><button id="b-exit" disabled>退出动作，回到静止姿势</button></div>
 
+  <h2>光照：一天 24 小时</h2>
+  <div class="row"><label for="o-hour">时刻</label><input type="range" id="o-hour" min="0" max="24" step="0.0166667" value="16.27"><output id="v-hour">16:16</output></div>
+  <div class="row"><label for="o-flow">时间流逝</label><input type="checkbox" id="o-flow"></div>
+  <div class="row"><label for="o-flowrate">流逝速度</label><input type="range" id="o-flowrate" min="1" max="60" step="1" value="10"><output id="v-flowrate">10</output></div>
+  <div class="stat" id="i-sky"></div>
+  <div class="hint">当地太阳时（12:00 太阳最高）· 北纬 59.9°、8 月下旬、满月 · 流逝速度：每秒走过的分钟数 · 需开启海洋环境</div>
+
   <h2>声音</h2>
   <div class="row"><span>座头鲸叫声</span><button id="b-call">▶ 播放</button></div>
   <div class="row"><label for="o-vol">音量</label><input type="range" id="o-vol" min="0" max="4" step="0.1" value="1"><output id="v-vol">1.0×</output></div>
@@ -109,6 +116,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { OceanEnvironment } from './env/ocean.js';
+import { DEFAULT_HOUR, formatHour } from './env/daylight.js';
 
 const MODEL_URL = './models/humpback-whale-rigged.glb';
 const $ = (id) => document.getElementById(id);
@@ -142,7 +150,8 @@ const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.bias = -0.0005;
-scene.add(sun, sun.target, new THREE.HemisphereLight(0xbfd9ff, 0x1a2633, 0.4));
+const hemi = new THREE.HemisphereLight(0xbfd9ff, 0x1a2633, 0.4);
+scene.add(sun, sun.target, hemi);
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.3 }));
 ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
@@ -405,7 +414,7 @@ $('b-reset').addEventListener('click', () => {
 // 动画片段 breach 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
 const SKY = new THREE.Color(0x9cc4dc), STUDIO_BG = scene.background.clone();
 // 海洋环境（海面、天空、雪山、水下、浪花）：见 env/ocean.js
-const ocean = new OceanEnvironment({ renderer, scene, camera, sun, base: '.' });
+const ocean = new OceanEnvironment({ renderer, scene, camera, sun, hemi, base: '.' });
 // 跟踪身体上的点：用于出入水的浪花和出水后身上的流水
 const tracked = () => bones.filter((b) => b.userData.deform && (b.userData.group === 'skull' ||
   /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[2345]_\d_/.test(b.name)));
@@ -507,6 +516,23 @@ $('o-sea').addEventListener('change', (e) => {
 $('o-view').addEventListener('change', (e) => { if (breach.active) setView(e.target.value); });
 $('b-exit').addEventListener('click', exitBreach);
 
+// ------------------------------------------------------------ 一天 24 小时的光照（太阳、月亮、天色），见 env/daylight.js
+function setHour(h) {
+  ocean.setTimeOfDay(h);
+  $('o-hour').value = ocean.hour;
+  $('v-hour').textContent = formatHour(ocean.hour);
+  const st = ocean.state, deg = (x) => (x >= 0 ? '' : '−') + Math.abs(Math.round(x)) + '°';
+  $('i-sky').textContent = `太阳高度 ${deg(st.sunEl)} · 月亮高度 ${deg(st.moonEl)} · ` +
+    (st.sunEl > 6 ? '白天' : st.sunEl > -0.8 ? (ocean.hour < 12 ? '日出' : '日落') : st.sunEl > -6 ? '民用晨昏蒙影'
+      : st.sunEl > -12 ? '航海晨昏蒙影' : st.sunEl > -18 ? '天文晨昏蒙影' : '夜');
+}
+setHour(DEFAULT_HOUR);
+$('o-hour').addEventListener('input', (e) => setHour(+e.target.value));
+$('o-flowrate').addEventListener('input', (e) => { $('v-flowrate').textContent = e.target.value; });
+function updateDaylight(dt) {
+  if ($('o-flow').checked && ocean.enabled) setHour(ocean.hour + dt * +$('o-flowrate').value / 60);
+}
+
 function updateBreach(dt) {
   const step = breach.playing ? dt * +$('o-rate').value : 0;
   if (breach.playing) {
@@ -563,6 +589,7 @@ const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
   if (breach.active) updateBreach(dt); else animatePose(dt);
+  updateDaylight(dt);
   updateControls();
   if (boneLines) { model.updateMatrixWorld(true); if (boneLines.visible) updateSkeletonView(); }
   if (ocean.enabled) ocean.render(); else renderer.render(scene, camera);
