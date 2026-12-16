@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>座头鲸骨骼查看</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1520;
+    font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif; color: #dce6ee; }
+  #view { position: fixed; inset: 0; display: block; }
+  .panel { position: fixed; top: 12px; left: 12px; width: 264px; max-height: calc(100% - 24px); overflow-y: auto; overflow-x: hidden;
+    box-sizing: border-box; padding: 12px 14px; background: rgba(12, 24, 36, .8);
+    border: 1px solid rgba(255,255,255,.08); border-radius: 10px; backdrop-filter: blur(6px); user-select: none; }
+  .panel h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+  .panel h2 { margin: 12px 0 4px; font-size: 12px; font-weight: 600; color: #9fb3c4; letter-spacing: .05em; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 5px 0; }
+  .row label { cursor: pointer; white-space: nowrap; }
+  .row input[type=range] { flex: 1; min-width: 0; max-width: 112px; }
+  .row output { width: 34px; text-align: right; font-size: 12px; color: #9fb3c4; font-variant-numeric: tabular-nums; }
+  button { font: inherit; color: inherit; background: #1b2e40; border: 1px solid #2d4a63;
+    border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  button:hover { background: #24405a; }
+  .btns { display: flex; gap: 6px; margin-top: 10px; }
+  .btns button { flex: 1; }
+  #legend { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; font-size: 12px; }
+  #legend label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  #legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; flex: none; }
+  #legend span { color: #7890a4; margin-left: auto; font-variant-numeric: tabular-nums; }
+  .stat { font-size: 12px; color: #9fb3c4; }
+  .hint { margin-top: 10px; font-size: 11px; color: #7890a4; }
+  #tip { position: fixed; pointer-events: none; padding: 3px 8px; border-radius: 5px; font-size: 12px;
+    background: rgba(5, 12, 20, .9); border: 1px solid #2d4a63; display: none; white-space: nowrap; }
+  #tip b { font-weight: 600; } #tip small { color: #7890a4; margin-left: 6px; }
+  .credit { position: fixed; right: 12px; bottom: 10px; font-size: 11px; color: #7890a4; }
+  .credit a { color: inherit; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
+  #loading .bar { width: 220px; height: 4px; margin-top: 8px; background: #1b2e40; border-radius: 2px; overflow: hidden; }
+  #loading .fill { height: 100%; width: 0; background: #5fb2e8; transition: width .15s; }
+  #error { color: #ff8a80; max-width: 420px; text-align: center; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/three/three.module.js",
+    "three/addons/": "./vendor/three/addons/"
+} }
+</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div class="panel">
+  <h1>座头鲸 · 骨骼</h1>
+  <div class="stat" id="i-stat">–</div>
+
+  <h2>显示</h2>
+  <div class="row"><label for="o-bones">骨骼</label><input type="checkbox" id="o-bones" checked></div>
+  <div class="row"><label for="o-skin">皮肤不透明度</label><input type="range" id="o-skin" min="0" max="1" step="0.05" value="0.35"><output id="v-skin">0.35</output></div>
+  <div class="row"><label for="o-rotate">自动旋转</label><input type="checkbox" id="o-rotate"></div>
+  <div id="legend"></div>
+
+  <h2>测试动作</h2>
+  <div class="row"><label for="o-swim">游动</label><input type="checkbox" id="o-swim"></div>
+  <div class="row"><label for="o-speed">游动速度</label><input type="range" id="o-speed" min="0.2" max="2" step="0.1" value="1"><output id="v-speed">1.0</output></div>
+  <div class="row"><label for="o-jaw">张嘴</label><input type="range" id="o-jaw" min="0" max="30" step="1" value="0"><output id="v-jaw">0°</output></div>
+  <div class="row"><label for="o-fin">胸鳍上下</label><input type="range" id="o-fin" min="-40" max="40" step="1" value="0"><output id="v-fin">0°</output></div>
+  <div class="row"><label for="o-fold">胸鳍弯曲</label><input type="range" id="o-fold" min="-30" max="30" step="1" value="0"><output id="v-fold">0°</output></div>
+  <div class="row"><label for="o-twist">尾鳍扭转</label><input type="range" id="o-twist" min="-30" max="30" step="1" value="0"><output id="v-twist">0°</output></div>
+  <div class="btns">
+    <button id="b-pose">恢复静止姿势</button>
+    <button id="b-reset">重置视角</button>
+  </div>
+  <div class="hint">鼠标停在骨头上显示名称 · 左键旋转 · 右键平移 · 滚轮缩放</div>
+</div>
+
+<div id="tip"></div>
+<div class="credit">模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）· 骨骼：tools/build_whale_rig.py</div>
+<div id="loading"><div><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const MODEL_URL = './models/humpback-whale-rigged.glb';
+const $ = (id) => document.getElementById(id);
+
+const GROUPS = {
+  skull:    ['头骨', 0xf2d16b], mandible: ['下颌骨', 0xf29f4b],
+  cervical: ['颈椎', 0xff6b6b], thoracic: ['胸椎', 0xff9f9f],
+  lumbar:   ['腰椎', 0x6bd6ff], caudal:   ['尾椎', 0x4b8bff],
+  rib:      ['肋骨', 0xb0b8c0], sternum:  ['胸骨', 0xb0b8c0], pelvis: ['骨盆残骨', 0xc890ff],
+  scapula:  ['肩胛骨', 0x7ee08a], humerus: ['肱骨', 0x5fcf6f], forearm: ['桡骨/尺骨', 0x3fbf9f],
+  carpus:   ['腕骨', 0xd070c0], digit:    ['掌骨/指骨', 0xff8fd0], root: ['根', 0x666666],
+};
+
+const canvas = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1d2733);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 500);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.autoRotateSpeed = 0.8;
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0005;
+scene.add(sun, sun.target, new THREE.HemisphereLight(0xbfd9ff, 0x1a2633, 0.4));
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.3 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+let model, materials = [], bones = [], byName = {}, home, radius = 1;
+let boneLines, jointPts;
+const hiddenGroups = new Set();
+
+new GLTFLoader().load(MODEL_URL, (gltf) => {
+  model = gltf.scene;
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  model.position.set(-center.x, -box.min.y, -center.z);
+  scene.add(model);
+  model.updateMatrixWorld(true);
+  radius = size.length() / 2;
+
+  model.traverse((o) => {
+    if (o.isSkinnedMesh) {
+      o.castShadow = o.receiveShadow = true;
+      o.frustumCulled = false;
+      for (const m of [].concat(o.material)) if (!materials.includes(m)) materials.push(m);
+    }
+    if (o.isBone && o.userData.group) {
+      const u = o.userData;
+      const tailWorld = new THREE.Vector3(...u.tail).applyMatrix4(model.matrixWorld);
+      u.tailLocal = o.worldToLocal(tailWorld.clone());
+      u.restQuat = o.quaternion.clone();
+      // 父骨骼静止姿势的世界旋转：用来把“世界坐标里的旋转轴”换算到父骨骼坐标系
+      u.parentRestWorldQuat = o.parent.getWorldQuaternion(new THREE.Quaternion());
+      bones.push(o);
+      byName[o.name] = o;
+    }
+  });
+
+  buildSkeletonView();
+  buildLegend();
+  const nDef = bones.filter((b) => b.userData.deform).length;
+  $('i-stat').textContent = `${bones.length} 根骨骼 · ${nDef} 根参与蒙皮 · 其余（肋骨、胸骨、骨盆残骨）仅作解剖参考`;
+
+  ground.scale.setScalar(radius * 20);
+  sun.position.set(radius * 1.2, radius * 2.5, radius * 1.5);
+  const sc = sun.shadow.camera;
+  sc.left = sc.bottom = -radius * 1.3; sc.right = sc.top = radius * 1.3;
+  sc.near = 0.1; sc.far = radius * 8; sc.updateProjectionMatrix();
+
+  controls.target.set(0, size.y * 0.45, radius * 0.3);
+  camera.position.set(radius * 2.3, radius * 0.5, radius * 0.45);
+  camera.near = radius / 100; camera.far = radius * 50; camera.updateProjectionMatrix();
+  controls.minDistance = radius * 0.1; controls.maxDistance = radius * 8;
+  controls.update();
+  home = { pos: camera.position.clone(), target: controls.target.clone() };
+
+  setSkinOpacity(+$('o-skin').value);
+  $('loading').style.display = 'none';
+}, (ev) => {
+  if (ev.lengthComputable) {
+    $('l-fill').style.width = (ev.loaded / ev.total * 100).toFixed(0) + '%';
+    $('l-text').textContent = `正在加载模型… ${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB`;
+  }
+}, (err) => {
+  console.error(err);
+  const hint = location.protocol === 'file:'
+    ? '请通过本地 HTTP 服务打开本页（例如在 html5 目录运行 python3 -m http.server）。'
+    : String(err && err.message || err);
+  $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
+});
+
+// ------------------------------------------------------------ 骨骼可视化
+function buildSkeletonView() {
+  const n = bones.length;
+  const lineGeo = new THREE.BufferGeometry();
+  lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 6), 3));
+  const col = new Float32Array(n * 6);
+  const ptGeo = new THREE.BufferGeometry();
+  ptGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const pcol = new Float32Array(n * 3);
+  bones.forEach((b, i) => {
+    const c = new THREE.Color(GROUPS[b.userData.group]?.[1] ?? 0xffffff);
+    if (!b.userData.deform) c.multiplyScalar(0.7);
+    c.toArray(col, i * 6); c.toArray(col, i * 6 + 3); c.toArray(pcol, i * 3);
+  });
+  lineGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  ptGeo.setAttribute('color', new THREE.BufferAttribute(pcol, 3));
+  boneLines = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ vertexColors: true, depthTest: false, transparent: true }));
+  jointPts = new THREE.Points(ptGeo, new THREE.PointsMaterial({ vertexColors: true, size: 5, sizeAttenuation: false, depthTest: false, transparent: true }));
+  boneLines.renderOrder = jointPts.renderOrder = 999;
+  boneLines.frustumCulled = jointPts.frustumCulled = false;
+  scene.add(boneLines, jointPts);
+}
+
+const _h = new THREE.Vector3(), _t = new THREE.Vector3();
+function updateSkeletonView() {
+  const lp = boneLines.geometry.attributes.position, pp = jointPts.geometry.attributes.position;
+  bones.forEach((b, i) => {
+    const hidden = hiddenGroups.has(b.userData.group);
+    b.getWorldPosition(_h);
+    _t.copy(b.userData.tailLocal).applyMatrix4(b.matrixWorld);
+    if (hidden) _t.copy(_h);
+    lp.setXYZ(i * 2, _h.x, _h.y, _h.z); lp.setXYZ(i * 2 + 1, _t.x, _t.y, _t.z);
+    if (hidden) pp.setXYZ(i, 0, -1e6, 0); else pp.setXYZ(i, _h.x, _h.y, _h.z);  // 隐藏的关节点移到视野外
+  });
+  lp.needsUpdate = pp.needsUpdate = true;
+}
+
+function buildLegend() {
+  const counts = {};
+  for (const b of bones) counts[b.userData.group] = (counts[b.userData.group] || 0) + 1;
+  $('legend').innerHTML = Object.entries(GROUPS).filter(([g]) => counts[g] && g !== 'root').map(([g, [zh, c]]) =>
+    `<label><input type="checkbox" data-g="${g}" checked hidden><i style="background:#${c.toString(16).padStart(6, '0')}"></i>${zh}<span>${counts[g]}</span></label>`
+  ).join('');
+  $('legend').addEventListener('change', (e) => {
+    const g = e.target.dataset.g;
+    if (e.target.checked) hiddenGroups.delete(g); else hiddenGroups.add(g);
+    e.target.parentElement.style.opacity = e.target.checked ? 1 : 0.35;
+  });
+  hiddenGroups.add('root');
+}
+
+// 鼠标悬停：屏幕空间里离鼠标最近的骨头
+const tip = $('tip');
+canvas.addEventListener('pointermove', (e) => {
+  if (!boneLines || !boneLines.visible || e.buttons) { tip.style.display = 'none'; return; }
+  const lp = boneLines.geometry.attributes.position;
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  let best = null, bestD = 8;
+  bones.forEach((bone, i) => {
+    if (hiddenGroups.has(bone.userData.group)) return;
+    a.fromBufferAttribute(lp, i * 2).project(camera);
+    b.fromBufferAttribute(lp, i * 2 + 1).project(camera);
+    if (a.z > 1 || b.z > 1) return;
+    const ax = (a.x + 1) / 2 * innerWidth, ay = (1 - a.y) / 2 * innerHeight;
+    const bx = (b.x + 1) / 2 * innerWidth, by = (1 - b.y) / 2 * innerHeight;
+    const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
+    const t = L2 ? Math.max(0, Math.min(1, ((e.clientX - ax) * dx + (e.clientY - ay) * dy) / L2)) : 0;
+    const d = Math.hypot(e.clientX - ax - t * dx, e.clientY - ay - t * dy);
+    if (d < bestD) { bestD = d; best = bone; }
+  });
+  if (best) {
+    tip.innerHTML = `<b>${best.userData.zh}</b><small>${best.name}${best.userData.deform ? '' : ' · 不参与蒙皮'}</small>`;
+    tip.style.left = e.clientX + 14 + 'px'; tip.style.top = e.clientY + 10 + 'px';
+    tip.style.display = 'block';
+  } else tip.style.display = 'none';
+});
+canvas.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+
+// ------------------------------------------------------------ 测试动作
+// 绕“世界坐标轴”旋转某根骨头（在静止姿势基础上叠加）。鲸鱼是背腹向（上下）摆尾，
+// 所以游动用的是横轴 X；尾鳍扭转用体轴 Z；胸鳍上下也用体轴 Z。
+const AX_X = new THREE.Vector3(1, 0, 0), AX_Z = new THREE.Vector3(0, 0, 1);
+const _q = new THREE.Quaternion(), _ax = new THREE.Vector3();
+const pose = new Map();                                  // bone -> 累加的四元数
+function addRot(bone, worldAxis, angle) {
+  if (!bone || !angle) return;
+  const u = bone.userData;
+  _ax.copy(worldAxis).applyQuaternion(u.parentRestWorldQuat.clone().invert());
+  _q.setFromAxisAngle(_ax, angle);
+  const cur = pose.get(bone) || new THREE.Quaternion();
+  pose.set(bone, _q.clone().multiply(cur));
+}
+function applyPose() {
+  for (const b of bones) b.quaternion.copy(b.userData.restQuat);
+  for (const [b, q] of pose) b.quaternion.premultiply(q);
+  pose.clear();
+}
+
+const spine = () => bones.filter((b) => ['cervical', 'thoracic', 'lumbar', 'caudal'].includes(b.userData.group));
+let swimT = 0;
+const deg = Math.PI / 180;
+function animatePose(dt) {
+  if (!bones.length) return;
+  const sp = spine();
+  if ($('o-swim').checked) {
+    swimT += dt * +$('o-speed').value;
+    const w = 2 * Math.PI * 0.35;
+    sp.forEach((b, i) => {
+      const u = i / (sp.length - 1);
+      // 胸椎几乎不动，从腰椎开始幅度增大，尾柄最大；波从头传向尾
+      const amp = 0.002 + 0.03 * THREE.MathUtils.smoothstep(u, 0.3, 0.75) - 0.012 * THREE.MathUtils.smoothstep(u, 0.9, 1);
+      addRot(b, AX_X, amp * Math.sin(w * swimT - u * 4.2));
+    });
+    for (const s of ['L', 'R']) {
+      addRot(byName[`humerus_${s}`], AX_Z, (s === 'L' ? 1 : -1) * 0.12 * Math.sin(w * swimT - 1.2));
+    }
+  }
+  const jaw = +$('o-jaw').value * deg;
+  addRot(byName['mandible_L'], AX_X, jaw); addRot(byName['mandible_R'], AX_X, jaw);
+  const fin = +$('o-fin').value * deg, fold = +$('o-fold').value * deg;
+  for (const s of ['L', 'R']) {
+    const sg = s === 'L' ? 1 : -1;
+    addRot(byName[`humerus_${s}`], AX_Z, sg * fin);
+    // 胸鳍弯曲：分摊到腕骨和每节指骨
+    const parts = bones.filter((b) => b.name.endsWith('_' + s) && (b.userData.group === 'digit' || b.userData.group === 'carpus'));
+    for (const b of parts) addRot(b, AX_Z, sg * fold / 6);
+  }
+  const twist = +$('o-twist').value * deg;
+  const tail = sp.slice(-8);
+  for (const b of tail) addRot(b, AX_Z, twist / tail.length);
+  applyPose();
+}
+
+// ------------------------------------------------------------ 控件
+function setSkinOpacity(v) {
+  for (const m of materials) {
+    m.transparent = v < 1; m.opacity = v; m.depthWrite = v >= 1; m.needsUpdate = true;
+  }
+  $('v-skin').textContent = v.toFixed(2);
+}
+$('o-skin').addEventListener('input', (e) => setSkinOpacity(+e.target.value));
+$('o-bones').addEventListener('change', (e) => { boneLines.visible = jointPts.visible = e.target.checked; });
+$('o-rotate').addEventListener('change', (e) => { controls.autoRotate = e.target.checked; });
+for (const [id, unit] of [['speed', ''], ['jaw', '°'], ['fin', '°'], ['fold', '°'], ['twist', '°']]) {
+  $('o-' + id).addEventListener('input', (e) => { $('v-' + id).textContent = (id === 'speed' ? (+e.target.value).toFixed(1) : e.target.value) + unit; });
+}
+$('b-pose').addEventListener('click', () => {
+  $('o-swim').checked = false; swimT = 0;
+  for (const id of ['jaw', 'fin', 'fold', 'twist']) { $('o-' + id).value = 0; $('v-' + id).textContent = '0°'; }
+});
+$('b-reset').addEventListener('click', () => {
+  if (!home) return;
+  camera.position.copy(home.pos); controls.target.copy(home.target); controls.update();
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  animatePose(dt);
+  controls.update();
+  if (boneLines) { model.updateMatrixWorld(true); if (boneLines.visible) updateSkeletonView(); }
+  renderer.render(scene, camera);
+});
+
+// 供以后开发和调试：在控制台用 whale.bones / whale.byName['Ca10'] 访问骨骼
+window.whale = { get bones() { return bones; }, get byName() { return byName; }, THREE };
+</script>
+</body>
+</html>
