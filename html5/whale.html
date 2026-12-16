@@ -58,9 +58,10 @@
 // 整个动作是 UTC 时间的函数（同一时刻打开的页面看到的一样），按 10 分钟一个周期重复：
 //   周期时间 c（秒），c = 0 是整 10 分（UTC），跃身动作从这一刻开始
 //   c = -40 … -20  在 8 字形航线上转进直道，开始下潜
-//   c = -20 …  0   下潜到约 11 米，拉起，加速上冲
+//   c = -20 …  0   下潜到约 11 米，拉起，加速上冲（摆尾加快、加大，胸鳍以摆尾一半的频率划水）
 //   c =   0 …  8   跃身出海（与 tools/whale_actions.py 的 breach 相同的关键帧）
-//   c =   8 … 30   水下翻回正面，减速，恢复游弋
+//   c =   5 …  8   落水后继续高频大幅摆尾稳住身体，翻回正面
+//   c =   8 … 30   减速，恢复游弋
 //   其余时间       海面下 3.5–12.5 米普通游弋（缓慢地上浮、下潜），沿一条闭合的 8 字形航线
 // 所有量（位置、朝向、深度、摆尾幅度和频率、胸鳍）都是带连续切线的样条，周期首尾也连续，
 // 摆尾相位按频率积分得到，所以动作之间没有切换，只有连续的过渡。
@@ -88,6 +89,10 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 500);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
+// 用户正在用鼠标 / 手指转镜头（跟踪取景时此时不改变拍摄方位，见 frameWhale）
+let userOrbit = false;
+controls.addEventListener('start', () => { userOrbit = true; });
+controls.addEventListener('end', () => { userOrbit = false; });
 controls.minDistance = 3;
 controls.maxDistance = 400;
 
@@ -232,8 +237,11 @@ const TL = (() => {
   // 跃身后：翻回正面，减速
   for (const [c, s, z] of [[10, 19.6, -3.4], [16, 31.2, -3.9], [30, 56.4, -4.6]]) { sK.push([c, s]); zK.push([c, z]); }
   ampK.push([-40, 0.022], [-20, 0.03], [-10, 0.045], [-6, 0.05],
-    [0, 0.05], [1.8, 0.055], [2.4, 0.0], [4.6, 0.0], [5.6, 0.02], [8, 0.015], [14, 0.022], [30, 0.021]);
-  freqK.push([-40, 0.3], [-14, 0.32], [-8, 0.6], [-4, 0.8], [8, 0.8], [14, 0.4], [22, 0.3]);
+    [0, 0.05], [1.8, 0.055], [2.4, 0.0], [4.6, 0.0],
+    // 落回水里（c ≈ 4.9）后继续跃身前的高频、大幅摆尾，尽快稳住身体；只持续到翻回正面（c = 8），之后恢复游弋
+    [4.9, 0.0], [5.6, 0.05], [8, 0.05], [10.5, 0.022], [14, 0.022], [30, 0.021]);
+  freqK.push([-40, 0.3], [-14, 0.32], [-8, 0.6], [-4, 0.8], [8, 0.8], [10.5, 0.478], [22, 0.3]);
+  // （10.5 秒的值让 c = 8 处的切线与原来的 [8, 0.8], [14, 0.4] 相同，跃身前的频率曲线不变）
   finK.push([-40, -0.1], [-6, -0.15], [0, -0.15], [1.8, -0.1], [2.6, 0.6], [3.2, 0.8], [4.0, 0.7], [4.45, 1.1],
     [5.3, 0.3], [6.5, 0], [12, -0.1]);
   // 游弋段：c = 30 … 560（= 下一周期的 -40），时快时慢（快时摆尾大、频率高，慢时近乎滑行）、深浅缓慢变化
@@ -253,8 +261,9 @@ const TL = (() => {
     ampK.push([c, 0.022 * q ** 1.5]);
     freqK.push([c, 0.3 * Math.sqrt(q)]);
   }
+  // amp 取非负：样条在 0 附近的下冲不能让摆尾反相
   const t = {
-    s: periodic(sK, LAPS * ROUTE.L), z: periodic(zK), amp: periodic(ampK), freq: periodic(freqK), fin: periodic(finK),
+    s: periodic(sK, LAPS * ROUTE.L), z: periodic(zK), amp: ((f) => (c) => Math.max(0, f(c)))(periodic(ampK)), freq: periodic(freqK), fin: periodic(finK),
     roll: periodic([[-40, 0], ...BREACH_KEYS.map((k) => [k[0], k[4]]), [11, 360]], 360),
     pitchKey: (c) => hermite(BREACH_KEYS.map((k) => [k[0], k[3]]), c),
     arch: periodic([[-40, 0], [0, 0], [2.2, 0], [3.1, 1.0], [3.9, 0.4], [4.4, -0.7], [5.2, 0], [8, 0]]),
@@ -272,9 +281,16 @@ const TL = (() => {
     const f = (wrapC(c) - C0) / DT, i = Math.min(Math.floor(f), M - 1);
     return ph[i] + (ph[i + 1] - ph[i]) * (f - i) - ph0;
   };
+  // 半频相位（转弯时内侧胸鳍用）：周期内摆尾的总圈数是奇数时，phase / 2 在周期首尾差半圈；
+  // 在整个周期里匀速补上这半圈（频率只差约 0.0008 Hz），首尾就连续了
+  const oddCycles = Math.round(ph[M] / (2 * Math.PI)) % 2;
+  t.halfPhase = (c) => t.phase(c) / 2 + Math.PI * oddCycles * (wrapC(c) - C0) / PERIOD;
   return t;
 })();
 
+const FIN_STROKE = 0.35;   // 跃身前胸鳍划水的幅度（弧度，上下各约 20°）
+const TURN_FIN_STROKE = 0.35;   // 转弯时外侧胸鳍划水的幅度（最急的弯，弧度，上下各约 20°）
+const TAIL_LAG = 2.6;          // 尾鳍上下位置落后摆尾相位的角度（实测：尾鳍高度 ≈ sin(phase - 2.6)）
 // 跃身关键帧起作用的程度：跃身前后 3 秒内从“按游动方向算的俯仰”过渡到关键帧
 const breachWeight = (c) => smooth(c, -3, -0.2) * (1 - smooth(c, 8, 11));
 
@@ -316,6 +332,10 @@ function bodyState(c, out) {
   out.vs = vs;
   out.phase = phase; out.amp = amp; out.arch = TL.arch(c);
   out.fin = TL.fin(c); out.fold = TL.fold(c); out.w = w;
+  // 跃身前的冲刺：胸鳍随尾鳍划水，频率是摆尾的一半（胸鳍相位 = 摆尾相位 / 2）：
+  // 尾鳍完整摆一次，胸鳍抬起；再摆一次，胸鳍划下。c = 0 时胸鳍在最低处
+  out.finEnv = smooth(c, -12, -8) * (1 - smooth(c, 1.0, 2.0));
+  out.finStroke = -FIN_STROKE * Math.cos(phase / 2) * out.finEnv;
   return out;
 }
 
@@ -493,15 +513,20 @@ function poseWhale(c) {
   //   上浮 / 拉起：两侧前缘一起上仰；下潜 / 压下：一起下压（像升降舵）；机动时两侧都多张开一些
   const c0 = st.c;
   const flap = 0.12 * Math.sin(2 * Math.PI * 1.2 * c0) * smooth(c0, 2.2, 2.6) * (1 - smooth(c0, 4.0, 4.4));
-  const spread = st.fin + flap + 0.08 * k1 * Math.sin(st.phase - 1.2);
+  const spread = st.fin + flap + st.finStroke + 0.08 * k1 * Math.sin(st.phase - 1.2) * (1 - st.finEnv);   // 划水时不叠加游弋的轻摆
   const pitchCmd = THREE.MathUtils.clamp(st.climb / (12 * deg) + st.bendV / 0.05, -1, 1);
   const effort = Math.max(Math.abs(st.turn), Math.abs(pitchCmd));
+  // 转弯：外侧胸鳍（左转时右鳍、右转时左鳍）随摆尾划水，频率与摆尾相同、与尾鳍反相——
+  //   尾鳍向下时胸鳍抬起，尾鳍向上时胸鳍划下（尾鳍高度 ≈ sin(phase - TAIL_LAG)，实测），幅度随转弯程度
+  //   内侧胸鳍也划水，频率和幅度都是外侧的一半（用半频相位）
+  const finBeat = -Math.sin(st.phase - TAIL_LAG), finBeatHalf = -Math.sin(TL.halfPhase(st.c) - TAIL_LAG / 2);
   for (const [s, sg] of [['L', 1], ['R', -1]]) {
     const outer = sg * st.turn;                      // 右转（turn > 0）时左鳍（L）在外侧
     const edgeUp = 0.3 * pitchCmd + 0.22 * outer;    // 前缘上仰的角度
+    const turnStroke = outer > 0 ? TURN_FIN_STROKE * outer * finBeat : TURN_FIN_STROKE / 2 * -outer * finBeatHalf;
     // 先绕鳍的长轴扭转（迎角），再整体抬起 / 放下；左右镜像：右鳍绕镜像轴、角度取反
     rot(byName[`humerus_${s}`], finAxis[s], sg > 0 ? -edgeUp : edgeUp);
-    rot(byName[`humerus_${s}`], AX_Z, sg * (spread + 0.22 * outer + 0.12 * effort));
+    rot(byName[`humerus_${s}`], AX_Z, sg * (spread + 0.22 * outer + 0.12 * effort + turnStroke));
     for (const b of finParts[s]) rot(b, AX_Z, sg * st.fold / 6);
   }
 }
@@ -549,7 +574,8 @@ const _aimF = new THREE.Vector3(), _aimR = new THREE.Vector3(), _aimU = new THRE
 const frame = { head: new THREE.Vector3(), dir: new THREE.Vector3(), dist: 0 };
 //   竖屏时还改变拍摄方位：正侧面拍时鲸鱼横着、比屏幕宽很多，改从前斜方（或后斜方，取离当前方向近的一侧）拍，
 //   与正侧面相差 OBLIQUE（屏幕越窄越大，竖屏手机约 35°，横屏为 0），身体在画面里变短，镜头可以更近。
-//   只在相机落在正侧面附近这个范围里时才转，转到范围边上；仰俯角不变
+//   只在相机落在正侧面附近这个范围里时才转，转到范围边上；仰俯角不变。
+//   用户拖动镜头时不转（否则正前方和正后方被这个范围隔开，从尾部一侧转不到头部），松手后再转到近的一边
 function frameWhale() {
   const sk = byName.skull;
   frame.head.copy(sk.userData.aimLocal).applyMatrix4(sk.matrixWorld);
@@ -557,7 +583,7 @@ function frameWhale() {
   if (_aimF.lengthSq() < 1e-6) camera.getWorldDirection(_aimF);
   const oblique = 35 * deg * THREE.MathUtils.clamp((1 - camera.aspect) / 0.5, 0, 1);
   const h = Math.hypot(_aimF.x, _aimF.z);
-  if (oblique > 0 && h > 1e-6) {
+  if (oblique > 0 && h > 1e-6 && !userOrbit) {
     // phi：从鲸鱼的前方（航向）量到相机所在方位的角度；±90° 是正侧面
     const camAng = Math.atan2(-_aimF.x, -_aimF.z);
     let phi = THREE.MathUtils.euclideanModulo(camAng - st.yaw + Math.PI, 2 * Math.PI) - Math.PI;
@@ -573,18 +599,37 @@ function frameWhale() {
   if (_aimR.lengthSq() < 1e-6) _aimR.set(1, 0, 0);
   _aimR.normalize();
   _aimU.crossVectors(_aimR, _aimF);
+  frame.dir.copy(_aimF);
+  frame.dist = fitDist(frame.head);
+  return frame;
+}
+// 注视点 center、观看方向 _aimF（_aimR、_aimU 为画面的右、上）时，刚好看到全身的距离
+function fitDist(center) {
   // 全身占画面的比例：小屏（手机，短边 < 500 CSS 像素）0.9，四周各留 5%；大屏 0.8，各留 10%
   const MARGIN = Math.min(innerWidth, innerHeight) < 500 ? 0.9 : 0.8;
   const tanV = Math.tan(camera.fov * deg / 2) * MARGIN, tanH = tanV * camera.aspect;
   let D = controls.minDistance;
   for (const pt of trackPts) {
-    _aimP.copy(pt).sub(frame.head);
+    _aimP.copy(pt).sub(center);
     const x = Math.abs(_aimP.dot(_aimR)), y = Math.abs(_aimP.dot(_aimU)), z = _aimP.dot(_aimF);
     D = Math.max(D, x / tanH - z, y / tanV - z, 1 - z);           // 点在相机前方、在视锥内
   }
-  frame.dir.copy(_aimF);
-  frame.dist = Math.min(D + 1.5, controls.maxDistance);           // +1.5：尾鳍两翼、胸鳍的厚度等跟踪点以外的部分
-  return frame;
+  return Math.min(D + 1.5, controls.maxDistance);                 // +1.5：尾鳍两翼、胸鳍的厚度等跟踪点以外的部分
+}
+// 跃身时的半水半空取景：相机在海面高度（y = 0）水平看，水线在画面正中；
+// 注视点在头部正上方 / 正下方的海面上，水平方位沿用 frameWhale 的方向，距离按全身取景（水上、水下对称）
+const split = { center: new THREE.Vector3(), dir: new THREE.Vector3(), dist: 0 };
+function frameSplit() {
+  split.dir.set(frame.dir.x, 0, frame.dir.z);
+  if (split.dir.lengthSq() < 1e-8) split.dir.set(1, 0, 0).applyQuaternion(camera.quaternion).setY(0);
+  if (split.dir.lengthSq() < 1e-8) split.dir.set(1, 0, 0);
+  split.dir.normalize();
+  _aimF.copy(split.dir);
+  _aimR.set(-_aimF.z, 0, _aimF.x);
+  _aimU.set(0, 1, 0);
+  split.center.set(frame.head.x, 0, frame.head.z);
+  split.dist = fitDist(split.center);
+  return split;
 }
 // 放相机：注视点 head，相机在 head 后方 dist 处。相机留在原来的一侧（水下 / 水上）：沿原方向后退会穿过海面时
 // （例如手机竖屏，要退得很远才能看到全身），改变俯仰让相机停在海面下 / 上 1 米，否则水上看不到水下的鲸鱼
@@ -612,15 +657,29 @@ $('aim').addEventListener('click', () => {
 // 摄像机按钮：自动跟踪（再按一次关闭）。每帧把注视点放在头部中心，保持观看方向，距离按全身取景：
 // 需要拉远时立即拉远（全身始终在画面内），可以推近时慢慢推近（摆尾引起的距离变化不会让画面来回伸缩）。
 // 跟踪时鼠标仍可绕鲸鱼旋转（改变观看方向），滚轮缩放由跟踪决定；按方向键会关闭跟踪
-const track = { on: false, dist: 0 };
+// 跃身时（跟踪中）：镜头在 SPLIT_TIME 秒内平滑转到海面高度，半水半空地看完整个跃身；
+// 鲸鱼落回水里、全身（所有跟踪点）都在水面 SPLIT_DEPTH 米以下后，再平滑转回水下跟踪
+const SPLIT_START = -0.5, SPLIT_TIME = 2, SPLIT_DEPTH = 0.3;
+const track = { on: false, dist: 0, splitOn: false, k: 0, distS: 0 };
+const _pU = new THREE.Vector3(), _tU = new THREE.Vector3(), _pS = new THREE.Vector3();
+// 全身最高的跟踪点的高度（海面 y = 0）
+function whaleTop() {
+  let top = -Infinity;
+  for (const pt of trackPts) top = Math.max(top, pt.y);
+  return top;
+}
+// 跃身时间：从 SPLIT_START 起，到跃身后全身落回水面 SPLIT_DEPTH 米以下为止
+const isBreachTime = (c) => (c >= SPLIT_START && c < 3) || (c >= 3 && c < 40 && whaleTop() >= -SPLIT_DEPTH);
 function setTrack(on) {
   if (on && (!model || !byName.skull)) return;
   track.on = on;
+  track.splitOn = false; track.k = 0; track.lastC = undefined;
   controls.enableZoom = !on;
   $('track').classList.toggle('on', on);
   $('track').setAttribute('aria-pressed', String(on));
   if (on) {
-    const under = camera.position.y < 0;
+    // 不在跃身时间：镜头直接进入水下跟踪；跃身时间：由 updateTrack 转到半水半空
+    const under = !isBreachTime(st.c) || camera.position.y < 0;
     for (let i = 0; i < 2; i++) { const f = frameWhale(); placeCamera(f.head, f.dir, f.dist, under); }
     track.dist = frame.dist;
     controls.update();
@@ -629,9 +688,35 @@ function setTrack(on) {
 $('track').addEventListener('click', () => setTrack(!track.on));
 function updateTrack(dt) {
   if (!track.on) return;
+  // 需要拉远时立即拉远，可以推近时慢慢推近
+  const ease = (cur, want) => (want > cur ? want : cur + (want - cur) * (1 - Math.exp(-dt / 3)));
+  // 转换的进度按周期时间（墙钟）走，不受帧率影响（慢机器上 dt 被限制在 0.1 秒）
+  const c = st.c, dc = THREE.MathUtils.clamp(c - (track.lastC ?? c), 0, 1);
+  track.lastC = c;
+  if (!track.splitOn && isBreachTime(c)) {
+    track.splitOn = true;
+    if (track.k === 0) track.distS = 0;
+  } else if (track.splitOn && c >= 3 && !isBreachTime(c)) {
+    track.splitOn = false;
+  } else if (track.splitOn && c < SPLIT_START) {
+    track.splitOn = false;
+  }
+  track.k = THREE.MathUtils.clamp(track.k + (track.splitOn ? dc : -dc) / SPLIT_TIME, 0, 1);
+  const w = smooth(track.k, 0, 1);
   const f = frameWhale();
-  track.dist = f.dist > track.dist ? f.dist : track.dist + (f.dist - track.dist) * (1 - Math.exp(-dt / 3));
-  placeCamera(f.head, f.dir, track.dist, camera.position.y < 0);
+  track.dist = ease(track.dist, f.dist);
+  if (track.k > 0) {
+    const sp = frameSplit();
+    track.distS = ease(track.distS, sp.dist);
+  }
+  // 跃身前后（转换过程中）一律按水下取景，结束后回到水下跟踪
+  placeCamera(f.head, f.dir, track.dist, track.k > 0 || camera.position.y < 0);
+  if (w > 0) {
+    _pU.copy(camera.position); _tU.copy(controls.target);
+    _pS.copy(split.center).addScaledVector(split.dir, -track.distS);
+    camera.position.lerpVectors(_pU, _pS, w);
+    controls.target.lerpVectors(_tU, split.center, w);
+  }
 }
 
 function updateControls() {
