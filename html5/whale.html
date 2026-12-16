@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>座头鲸</title>
+<!--
+  素材来源（页面上不显示）：
+  模型 Grab3D "Humpback Whale"（CC0）https://grab3d.com/models/animals/humpback-whale/ ，骨骼由 tools/build_whale_rig.py 生成；
+  背景照片 "Pederson and Aialik Glaciers"，美国国家公园管理局阿拉斯加地区，公有领域（已裁剪），见 textures/README.md
+  https://commons.wikimedia.org/wiki/File:Pederson_and_Aialik_Glaciers_(9027082360).jpg
+-->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1520;
+    font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif; color: #dce6ee; }
+  #view { position: fixed; inset: 0; display: block; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
+  #loading .bar { width: 220px; height: 4px; margin-top: 8px; background: #1b2e40; border-radius: 2px; overflow: hidden; }
+  #loading .fill { height: 100%; width: 0; background: #5fb2e8; transition: width .15s; }
+  #error { color: #ff8a80; max-width: 420px; text-align: center; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/three/three.module.js",
+    "three/addons/": "./vendor/three/addons/"
+} }
+</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="loading"><div><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
+
+<script type="module">
+// 座头鲸：海面下游弋，每天从 UTC 0:00 起每 10 分钟跃身出海一次。
+//
+// 整个动作是 UTC 时间的函数（同一时刻打开的页面看到的一样），按 10 分钟一个周期重复：
+//   周期时间 c（秒），c = 0 是整 10 分（UTC），跃身动作从这一刻开始
+//   c = -40 … -20  在环形航线上转进直道，开始下潜
+//   c = -20 …  0   下潜到约 11 米，拉起，加速上冲
+//   c =   0 …  8   跃身出海（与 tools/whale_actions.py 的 breach 相同的关键帧）
+//   c =   8 … 30   水下翻回正面，减速，恢复游弋
+//   其余时间       海面下 3.5–5.5 米普通游弋，沿一条闭合的环形航线
+// 所有量（位置、朝向、深度、摆尾幅度和频率、胸鳍）都是带连续切线的样条，周期首尾也连续，
+// 摆尾相位按频率积分得到，所以动作之间没有切换，只有连续的过渡。
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OceanEnvironment } from './env/ocean.js';
+import { DEFAULT_HOUR } from './env/daylight.js';
+
+const MODEL_URL = './models/humpback-whale-rigged.glb';
+const $ = (id) => document.getElementById(id);
+const deg = Math.PI / 180;
+const smooth = THREE.MathUtils.smoothstep;
+
+// ------------------------------------------------------------ 渲染器、相机、灯光、海洋
+const canvas = $('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 500);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.minDistance = 3;
+controls.maxDistance = 400;
+
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0005;
+const sc = sun.shadow.camera;
+sc.left = sc.bottom = -18; sc.right = sc.top = 18; sc.near = 0.1; sc.far = 160;
+const hemi = new THREE.HemisphereLight(0xbfd9ff, 0x1a2633, 0.4);
+scene.add(sun, sun.target, hemi);
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+// 海洋环境（海面、天空、雪山、水下、浪花）：见 env/ocean.js；光照固定在默认时刻
+const ocean = new OceanEnvironment({ renderer, scene, camera, sun, hemi, base: '.' });
+ocean.setTimeOfDay(DEFAULT_HOUR);
+ocean.enable();
+
+// 初始镜头：跃身动作的“船上”视角（相对鲸鱼的位置）。之后镜头跟着鲸鱼平移，鼠标可以旋转、缩放
+const VIEW_OFFSET = new THREE.Vector3(34, 4, 5), VIEW_TARGET_Y = -1;
+
+// ------------------------------------------------------------ 样条
+// 分段三次 Hermite，切线按 Catmull-Rom（与 whale_actions.py 的 hermite 相同）；端点切线为 0、端点外取端点值
+function hermite(keys, t) {
+  const n = keys.length;
+  if (t <= keys[0][0]) return keys[0][1];
+  if (t >= keys[n - 1][0]) return keys[n - 1][1];
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (keys[m][0] <= t) lo = m; else hi = m; }
+  const i = lo, [t0, v0] = keys[i], [t1, v1] = keys[i + 1], h = t1 - t0, s = (t - t0) / h;
+  const tan = (j) => (j === 0 || j === n - 1 ? 0 : (keys[j + 1][1] - keys[j - 1][1]) / (keys[j + 1][0] - keys[j - 1][0]));
+  const s2 = s * s, s3 = s2 * s;
+  return (2 * s3 - 3 * s2 + 1) * v0 + (s3 - 2 * s2 + s) * h * tan(i) + (-2 * s3 + 3 * s2) * v1 + (s3 - s2) * h * tan(i + 1);
+}
+// 周期样条：关键帧覆盖一个周期 [C0, C0 + PERIOD)，前后各接一份（值加减 offset，用于一直增加的量）
+const PERIOD = 600, C0 = -40;
+function periodic(keys, offset = 0) {
+  const ext = [...keys.map(([t, v]) => [t - PERIOD, v - offset]), ...keys, ...keys.map(([t, v]) => [t + PERIOD, v + offset])];
+  return (c) => hermite(ext, c);
+}
+const wrapC = (c) => C0 + THREE.MathUtils.euclideanModulo(c - C0, PERIOD);
+
+// ------------------------------------------------------------ 航线：闭合的环形（两条直道 + 两个弯，曲率平滑过渡）
+// 弧长 p（米）从直道 A 起点算，鲸鱼沿 +p 方向游。直道 A 上跃身：跃身起点在 (0, -7)，朝 +Z（与 breach 动画一致）。
+const ROUTE = (() => {
+  const STRAIGHT = 90, R = 14, ARC = Math.PI * R, L = 2 * (STRAIGHT + ARC), DP = 0.05;
+  const N = Math.round(L / DP), dp = L / N;
+  const kRaw = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    const p = (i * dp) % (STRAIGHT + ARC);
+    kRaw[i] = p >= STRAIGHT ? -1 / R : 0;                    // 负 = 右转（朝 +Z 时转向 -X）
+  }
+  // 曲率做 20 米宽的平滑（周期卷积），直道与弯道之间不会突然开始转向
+  const W = Math.round(10 / dp), kap = new Float64Array(N);
+  let acc = 0;
+  for (let j = -W; j <= W; j++) acc += kRaw[(j + N) % N];
+  for (let i = 0; i < N; i++) {
+    kap[i] = acc / (2 * W + 1);
+    acc += kRaw[(i + W + 1) % N] - kRaw[(i - W + N) % N];
+  }
+  const th = new Float64Array(N + 1), x = new Float64Array(N + 1), z = new Float64Array(N + 1);
+  for (let i = 0; i < N; i++) {
+    th[i + 1] = th[i] + kap[i] * dp;
+    const a = (th[i] + th[i + 1]) / 2;
+    x[i + 1] = x[i] + Math.sin(a) * dp;
+    z[i + 1] = z[i] + Math.cos(a) * dp;
+  }
+  // 数值误差：把首尾的微小缺口均匀分摊，保证闭合
+  const ex = x[N] - x[0], ez = z[N] - z[0];
+  for (let i = 0; i <= N; i++) { x[i] -= ex * i / N; z[i] -= ez * i / N; }
+  // 平移、旋转：跃身起点 P_B 处在 (0, -7)，朝 +Z
+  const P_B = 40, iB = Math.round(P_B / dp), rot = -th[iB], cr = Math.cos(rot), sr = Math.sin(rot);
+  const bx = x[iB], bz = z[iB];
+  for (let i = 0; i <= N; i++) {
+    const dx = x[i] - bx, dz = z[i] - bz;
+    x[i] = dx * cr + dz * sr; z[i] = -dx * sr + dz * cr - 7;
+    th[i] += rot;
+  }
+  // s：周期里的前进距离（跃身起点 s = 0）
+  function at(s, out) {
+    const f = THREE.MathUtils.euclideanModulo(s + P_B, L) / dp, i = Math.min(Math.floor(f), N - 1), k = f - i;
+    out.x = x[i] + (x[i + 1] - x[i]) * k;
+    out.z = z[i] + (z[i + 1] - z[i]) * k;
+    out.yaw = th[i] + (th[i + 1] - th[i]) * k;
+    out.kappa = kap[i];
+    return out;
+  }
+  return { L, at };
+})();
+
+// ------------------------------------------------------------ 动作时间轴（周期时间 c，秒）
+// 跃身段：tools/whale_actions.py 里 BREACH_PATH 等关键帧（前进距离 s = 7 - Y，深度 = 重心 Z）
+const BREACH_KEYS = [
+  // c,    s,    z,  俯仰°, 翻滚°
+  [0.0, 0.0, -10.0, 32, 0], [1.2, 3.4, -6.0, 55, 0], [2.0, 5.2, -1.8, 70, 10], [2.6, 6.0, 3.0, 76, 45],
+  [3.15, 6.5, 4.6, 70, 90], [3.75, 7.1, 3.2, 45, 130], [4.3, 7.9, 0.2, 12, 165], [4.9, 9.2, -2.2, -6, 185],
+  [6.2, 11.8, -3.6, -4, 280], [8.0, 15.5, -3.2, 0, 360],
+];
+const LAPS = 4;                                      // 每个周期沿航线游 4 圈
+const TL = (() => {
+  const sK = [], zK = [], ampK = [], freqK = [], finK = [];
+  // 下潜、拉起、加速
+  for (const [c, s, z] of [[-40, -79, -4.5], [-30, -60.5, -4.6], [-20, -41.5, -6.0], [-12, -25.5, -9.0], [-6, -13.0, -11.0], [-3, -6.5, -11.2]]) {
+    sK.push([c, s]); zK.push([c, z]);
+  }
+  for (const [c, s, z] of BREACH_KEYS) { sK.push([c, s]); zK.push([c, z]); }
+  // 跃身后：翻回正面，减速
+  for (const [c, s, z] of [[10, 19.6, -3.4], [16, 31.2, -3.9], [30, 56.4, -4.6]]) { sK.push([c, s]); zK.push([c, z]); }
+  ampK.push([-40, 0.022], [-20, 0.03], [-10, 0.045], [-6, 0.05],
+    [0, 0.05], [1.8, 0.055], [2.4, 0.0], [4.6, 0.0], [5.6, 0.02], [8, 0.015], [14, 0.022], [30, 0.021]);
+  freqK.push([-40, 0.3], [-14, 0.32], [-8, 0.6], [-4, 0.8], [8, 0.8], [14, 0.4], [22, 0.3]);
+  finK.push([-40, -0.1], [-6, -0.15], [0, -0.15], [1.8, -0.1], [2.6, 0.6], [3.2, 0.8], [4.0, 0.7], [4.45, 1.1],
+    [5.3, 0.3], [6.5, 0], [12, -0.1]);
+  // 游弋段：c = 30 … 560（= 下一周期的 -40），时快时慢（快时摆尾大、频率高，慢时近乎滑行）、深浅缓慢变化
+  const n = 26, c1 = 30, dc = (PERIOD + C0 - c1) / n;
+  const pace = (i) => 1 + 0.13 * Math.sin(i * 1.7 + 0.4) + 0.07 * Math.sin(i * 0.63 + 1.1);   // 第 i 段的快慢（i = 0 … n-1）
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += pace(i) * dc;
+  const sEnd = -79 + LAPS * ROUTE.L, vb = (sEnd - 56.4) / sum;    // 周期末尾正好回到 c = -40 的位置
+  let s = 56.4;
+  for (let i = 1; i < n; i++) {
+    s += vb * pace(i - 1) * dc;
+    const c = c1 + i * dc, q = (pace(i - 1) + pace(i)) / 2;
+    sK.push([c, s]);
+    zK.push([c, -4.6 + 0.9 * Math.sin(i * 0.9 + 0.5) * Math.min(1, i / 3, (n - i) / 3)]);
+    ampK.push([c, 0.022 * q ** 1.5]);
+    freqK.push([c, 0.3 * Math.sqrt(q)]);
+  }
+  const t = {
+    s: periodic(sK, LAPS * ROUTE.L), z: periodic(zK), amp: periodic(ampK), freq: periodic(freqK), fin: periodic(finK),
+    roll: periodic([[-40, 0], ...BREACH_KEYS.map((k) => [k[0], k[4]]), [11, 360]], 360),
+    pitchKey: (c) => hermite(BREACH_KEYS.map((k) => [k[0], k[3]]), c),
+    arch: periodic([[-40, 0], [0, 0], [2.2, 0], [3.1, 1.0], [3.9, 0.4], [4.4, -0.7], [5.2, 0], [8, 0]]),
+    fold: periodic([[-40, 0], [0, 0], [2.6, 0.15], [4.45, 0.35], [5.5, 0], [8, 0]]),
+    cruiseSpeed: vb,
+  };
+  // 摆尾相位 = 2π ∫ 频率。周期内的总相位凑成 2π 的整数倍（只微调游弋段的频率），c = 0 时相位为 0（与 breach 动画相同）
+  const DT = 0.01, M = Math.round(PERIOD / DT), ph = new Float64Array(M + 1), cruise = (c) => smooth(c, 24, 34) * (1 - smooth(c, 540, 550));
+  let A = 0, B = 0;
+  for (let i = 0; i < M; i++) { const c = C0 + (i + 0.5) * DT, f = t.freq(c) * DT; A += f; B += f * cruise(c); }
+  const k = 1 + (Math.round(A) - A) / B;
+  for (let i = 0; i < M; i++) { const c = C0 + (i + 0.5) * DT; ph[i + 1] = ph[i] + 2 * Math.PI * t.freq(c) * DT * (1 + (k - 1) * cruise(c)); }
+  const ph0 = ph[Math.round(-C0 / DT)];
+  t.phase = (c) => {
+    const f = (wrapC(c) - C0) / DT, i = Math.min(Math.floor(f), M - 1);
+    return ph[i] + (ph[i + 1] - ph[i]) * (f - i) - ph0;
+  };
+  return t;
+})();
+
+// 跃身关键帧起作用的程度：跃身前后 3 秒内从“按游动方向算的俯仰”过渡到关键帧
+const breachWeight = (c) => smooth(c, -3, -0.2) * (1 - smooth(c, 8, 11));
+
+// 周期时间 c 时的全部状态
+const _r = {};
+function bodyState(c, out) {
+  c = wrapC(c);
+  const h = 0.05;
+  const s = TL.s(c), vs = (TL.s(c + h) - TL.s(c - h)) / (2 * h), vz = (TL.z(c + h) - TL.z(c - h)) / (2 * h);
+  const w = breachWeight(c), phase = TL.phase(c), amp = TL.amp(c);
+  ROUTE.at(s, _r);
+  // 俯仰：游弋时顺着运动方向（上浮抬头、下潜低头），每次摆尾身体随之微微起伏
+  const pitchAuto = Math.atan2(vz, vs) / deg;
+  const swimK = (1 - w) * amp / 0.022;
+  out.c = c;
+  out.x = _r.x; out.z = _r.z; out.yaw = _r.yaw;
+  out.y = TL.z(c) + 0.035 * swimK * Math.sin(phase - 1.0);
+  out.pitch = (pitchAuto + (TL.pitchKey(c) - pitchAuto) * w + 0.7 * swimK * Math.cos(phase - 1.0)) * deg;
+  // 翻滚：跃身的翻身 + 转弯时向内侧倾斜
+  out.roll = -TL.roll(c) * deg + THREE.MathUtils.clamp(-2.3 * vs * _r.kappa, -0.35, 0.35) * (1 - w);
+  out.vs = vs;
+  out.phase = phase; out.amp = amp; out.arch = TL.arch(c);
+  out.fin = TL.fin(c); out.fold = TL.fold(c); out.w = w;
+  return out;
+}
+
+// ------------------------------------------------------------ 模型
+let model, bones = [], byName = {}, spine = [], finParts = { L: [], R: [] };
+let root, rootRestModel, rootParentInv, com3 = new THREE.Vector3();
+const headSamples = [];   // 头部的附加跟踪点 { bone, local }
+let trackList, trackPts, trackUpper, trackFins;
+
+new GLTFLoader().load(MODEL_URL, (gltf) => {
+  model = gltf.scene;
+  scene.add(model);                       // 模型坐标即世界坐标：海面 y = 0
+  model.updateMatrixWorld(true);
+  model.traverse((o) => {
+    if (o.isSkinnedMesh) {
+      o.castShadow = o.receiveShadow = true;
+      o.frustumCulled = false;
+      for (const m of [].concat(o.material)) ocean.patchMaterial(m);
+    }
+    if (o.isBone && o.userData.group) {
+      const u = o.userData;
+      u.restQuat = o.quaternion.clone();
+      u.restPos = o.position.clone();
+      u.parentRestWorldQuat = o.parent.getWorldQuaternion(new THREE.Quaternion());
+      bones.push(o);
+      byName[o.name] = o;
+    }
+  });
+  spine = bones.filter((b) => ['cervical', 'thoracic', 'lumbar', 'caudal'].includes(b.userData.group));
+  for (const s of ['L', 'R']) finParts[s] = bones.filter((b) => b.name.endsWith('_' + s) && ['digit', 'carpus'].includes(b.userData.group));
+  root = byName.root;
+  rootRestModel = root.matrixWorld.clone();
+  rootParentInv = root.parent.matrixWorld.clone().invert();
+
+  // 头部只有一根头骨：沿头骨到吻端再取几个点，让头部入水时整个头周围都有水花
+  if (byName.skull) {
+    const sk = byName.skull, S = sk.getWorldPosition(new THREE.Vector3());
+    const T = new THREE.Vector3(...sk.userData.tail).applyMatrix4(model.matrixWorld);
+    for (const [f, w] of [[0.3, 0.9], [0.6, 0.7], [0.9, 0.35]]) {
+      for (const lat of [-w, 0, w]) headSamples.push({ bone: sk, local: sk.worldToLocal(S.clone().lerp(T, f).add(new THREE.Vector3(lat, 0, 0))) });
+    }
+  }
+  calibrate(gltf.animations.find((a) => a.name === 'breach'));
+
+  trackList = bones.filter((b) => b.userData.deform && (b.userData.group === 'skull' ||
+    /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[2345]_\d_/.test(b.name)));
+  trackPts = trackList.concat(headSamples).map(() => new THREE.Vector3());
+  trackUpper = trackList.map((b, i) => (b.userData.group === 'skull' || /^(C1|T\d+)$/.test(b.name) ? i : -1)).filter((i) => i >= 0)
+    .concat(headSamples.map((h, k) => trackList.length + k));
+  trackFins = trackList.map((b, i) => (/^(humerus|carpus)_|^digit/.test(b.name) ? i : -1)).filter((i) => i >= 0);
+
+  poseWhale(nowCycle());
+  const st = bodyState(nowCycle(), {});
+  follow.set(st.x, VIEW_TARGET_Y, st.z);
+  controls.target.copy(follow);
+  camera.position.copy(follow).add(VIEW_OFFSET);
+  controls.update();
+  $('loading').style.display = 'none';
+}, (ev) => {
+  if (ev.lengthComputable) {
+    $('l-fill').style.width = (ev.loaded / ev.total * 100).toFixed(0) + '%';
+    $('l-text').textContent = `正在加载模型… ${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB`;
+  }
+}, (err) => {
+  console.error(err);
+  const hint = location.protocol === 'file:'
+    ? '请通过本地 HTTP 服务打开本页（例如在 html5 目录运行 python3 -m http.server）。'
+    : String(err && err.message || err);
+  $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
+});
+
+// 身体整体变换（与 whale_actions.py 相同，换到 glTF 的 Y 向上坐标）：
+//   平移到重心位置 · 航向 · 俯仰（抬头为正）· 翻滚 · 把重心移到原点
+const _m = new THREE.Matrix4(), _m2 = new THREE.Matrix4();
+function bodyMatrix(x, y, z, yaw, pitch, roll, out) {
+  out.makeTranslation(x, y, z);
+  out.multiply(_m2.makeRotationY(yaw));
+  out.multiply(_m2.makeRotationX(-pitch));
+  out.multiply(_m2.makeRotationZ(roll));
+  return out.multiply(_m2.makeTranslation(-com3.x, -com3.y, -com3.z));
+}
+
+// 重心（转动中心）取自烘焙的 breach 动画：t = 0 时 root 的变换 = 身体变换 · root 静止变换
+function calibrate(clip) {
+  com3.set(0, 0, 0);
+  if (!clip) { console.warn('模型里没有 breach 动画，无法校准重心'); return; }
+  const mixer = new THREE.AnimationMixer(model), action = mixer.clipAction(clip).play();
+  const sample = (t) => { action.time = t; mixer.update(0); model.updateMatrixWorld(true); return root.matrixWorld.clone(); };
+  const restInv = rootRestModel.clone().invert();
+  const body0 = sample(0).multiply(restInv);
+  // body0 = T(0, -10, -7) · Rx(-32°) · T(-com)  →  T(-com) = Rx(32°) · T(0, 10, 7) · body0
+  const m = new THREE.Matrix4().makeRotationX(32 * deg).multiply(_m.makeTranslation(0, 10, 7)).multiply(body0);
+  com3.setFromMatrixPosition(m).negate();
+  // 检查：在几个时刻比较本页的身体变换与烘焙的动画
+  let err = 0;
+  for (const [t, s, zz, p, r] of BREACH_KEYS) {
+    const baked = sample(t).multiply(restInv);
+    const mine = bodyMatrix(0, zz, s - 7, 0, p * deg, -r * deg, new THREE.Matrix4());
+    for (let i = 0; i < 16; i++) err = Math.max(err, Math.abs(baked.elements[i] - mine.elements[i]));
+  }
+  console.info(`重心 (${com3.toArray().map((v) => v.toFixed(3)).join(', ')})，与 breach 动画的最大误差 ${err.toExponential(2)}`);
+  action.stop();
+  mixer.uncacheRoot(model);
+  for (const b of bones) { b.quaternion.copy(b.userData.restQuat); b.position.copy(b.userData.restPos); }
+}
+
+// ------------------------------------------------------------ 姿势
+// 骨骼绕“静止姿势下的世界轴”旋转（与 whale_actions.py 相同）：脊柱上下摆 = X 轴，胸鳍 = 体轴（Z）
+const AX_X = new THREE.Vector3(1, 0, 0), AX_Z = new THREE.Vector3(0, 0, 1);
+const _q = new THREE.Quaternion(), _ax = new THREE.Vector3(), _iq = new THREE.Quaternion();
+function rot(bone, axis, angle) {
+  if (!bone) return;
+  const u = bone.userData;
+  _ax.copy(axis).applyQuaternion(_iq.copy(u.parentRestWorldQuat).invert());
+  bone.quaternion.premultiply(_q.setFromAxisAngle(_ax, angle));
+}
+const st = {}, _body = new THREE.Matrix4(), _s = new THREE.Vector3();
+function poseWhale(c) {
+  bodyState(c, st);
+  for (const b of bones) { b.quaternion.copy(b.userData.restQuat); b.position.copy(b.userData.restPos); }
+  bodyMatrix(st.x, st.y, st.z, st.yaw, st.pitch, st.roll, _body);
+  _m.copy(rootParentInv).multiply(_body).multiply(rootRestModel).decompose(root.position, root.quaternion, _s);
+  // 脊柱：摆尾（波从头传向尾，腰椎以后幅度变大）+ 背弓
+  const n = spine.length;
+  spine.forEach((b, i) => {
+    const u = i / (n - 1);
+    rot(b, AX_X, st.amp * smooth(u, 0.3, 0.75) * Math.sin(st.phase - 4.2 * u) + 0.012 * st.arch * smooth(u, 0.25, 0.9));
+  });
+  // 胸鳍：张开 + 空中拍动 + 游弋时随摆尾轻轻上下；弯曲分摊到腕骨和每节指骨
+  const c0 = st.c;
+  const flap = 0.12 * Math.sin(2 * Math.PI * 1.2 * c0) * smooth(c0, 2.2, 2.6) * (1 - smooth(c0, 4.0, 4.4));
+  const spread = st.fin + flap + 0.08 * (1 - st.w) * Math.sin(st.phase - 1.2);
+  for (const [s, sg] of [['L', 1], ['R', -1]]) {
+    rot(byName[`humerus_${s}`], AX_Z, sg * spread);
+    for (const b of finParts[s]) rot(b, AX_Z, sg * st.fold / 6);
+  }
+}
+
+// ------------------------------------------------------------ 时间：UTC 0:00 起每 10 分钟一个周期
+const nowCycle = () => (Date.now() / 1000) % 86400 % PERIOD;     // 0 = 整 10 分（UTC），跃身开始
+
+// ------------------------------------------------------------ 镜头跟随：目标点平滑地跟着鲸鱼（只跟水平位置），相机一起平移
+const follow = new THREE.Vector3(), _want = new THREE.Vector3(), _d = new THREE.Vector3();
+function updateFollow(dt) {
+  // 往前看一点，抵消平滑带来的滞后
+  _want.set(st.x + Math.sin(st.yaw) * st.vs * 2, VIEW_TARGET_Y, st.z + Math.cos(st.yaw) * st.vs * 2);
+  _d.copy(_want).sub(follow).multiplyScalar(1 - Math.exp(-dt / 2));
+  follow.add(_d);
+  controls.target.add(_d);
+  camera.position.add(_d);
+}
+
+// 镜头贴近海面（半水半空）时鼠标操作变慢，便于把水线停在想要的位置（与 whale-rig.html 相同）
+const ctl = { sph0: new THREE.Spherical(), sph1: new THREE.Spherical(), off: new THREE.Vector3(),
+  target0: new THREE.Vector3(), d: new THREE.Vector3() };
+function updateControls() {
+  const slow = 1 - smooth(Math.abs(camera.position.y), 0.2, 2.5);
+  if (slow <= 0) { controls.update(); return; }
+  ctl.sph0.setFromVector3(ctl.off.copy(camera.position).sub(controls.target));
+  ctl.target0.copy(controls.target);
+  controls.update();
+  const kV = THREE.MathUtils.lerp(1, 0.05, slow), kH = THREE.MathUtils.lerp(1, 0.4, slow);
+  const s0 = ctl.sph0, s1 = ctl.sph1.setFromVector3(ctl.off.copy(camera.position).sub(controls.target));
+  let dTheta = s1.theta - s0.theta;
+  dTheta -= Math.round(dTheta / (2 * Math.PI)) * 2 * Math.PI;
+  s1.theta = s0.theta + dTheta * kH;
+  s1.phi = s0.phi + (s1.phi - s0.phi) * kV;
+  s1.radius = s0.radius + (s1.radius - s0.radius) * kH;
+  ctl.d.copy(controls.target).sub(ctl.target0);
+  ctl.d.multiplyScalar(kH).y *= kV / kH;
+  controls.target.copy(ctl.target0).add(ctl.d);
+  camera.position.copy(controls.target).add(ctl.off.setFromSpherical(s1));
+  camera.lookAt(controls.target);
+}
+
+// ------------------------------------------------------------ 每帧
+const clock = new THREE.Clock();
+let lastWall = performance.now();
+renderer.setAnimationLoop(() => {
+  const wall = performance.now(), gap = (wall - lastWall) / 1000;
+  lastWall = wall;
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (model) {
+    poseWhale(nowCycle());
+    model.updateMatrixWorld(true);
+    // 页面在后台停过（时间跳了一大段）：不要把瞬移当成出入水
+    if (gap > 0.25) ocean.resetTracking();
+    trackList.forEach((b, i) => b.getWorldPosition(trackPts[i]));
+    headSamples.forEach((h, k) => trackPts[trackList.length + k].copy(h.local).applyMatrix4(h.bone.matrixWorld));
+    ocean.track(trackPts, dt, trackUpper, trackFins);
+    // 阴影相机跟着鲸鱼
+    sun.target.position.set(st.x, 0, st.z);
+    sun.position.copy(ocean.state.keyDir).multiplyScalar(60).add(sun.target.position);
+    updateFollow(dt);
+  }
+  ocean.update(dt);
+  updateControls();
+  ocean.render();
+});
+
+// 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
+window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE };
+</script>
+</body>
+</html>
