@@ -311,7 +311,7 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
 }, (err) => {
   console.error(err);
   const hint = location.protocol === 'file:'
-    ? '请通过本地 HTTP 服务打开本页（例如在 html5 目录运行 python3 -m http.server）。'
+    ? '请通过本地 HTTP 服务打开本页（例如运行 python3 html5/tools/serve.py）。'
     : String(err && err.message || err);
   $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
 });
