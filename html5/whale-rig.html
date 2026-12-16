@@ -85,6 +85,7 @@
   <div class="row"><label for="o-view">视角</label>
     <select id="o-view">
       <option value="boat">船上</option>
+      <option value="half">半水半空</option>
       <option value="far">远景（雪山）</option>
       <option value="under">水下</option>
       <option value="up">水下仰视</option>
@@ -99,7 +100,7 @@
 </div>
 
 <div id="tip"></div>
-<div class="credit">模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）· 骨骼：tools/build_whale_rig.py · 叫声：<a href="https://videos.fisheries.noaa.gov/detail/video/6403309443112/humpback-whale-call" target="_blank" rel="noopener">NOAA Fisheries</a></div>
+<div class="credit">模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）· 骨骼：tools/build_whale_rig.py · 叫声：<a href="https://videos.fisheries.noaa.gov/detail/video/6403309443112/humpback-whale-call" target="_blank" rel="noopener">NOAA Fisheries</a> · 背景照片：<a href="https://commons.wikimedia.org/wiki/File:Aialik_Bay,_Kenai_Fjords_National_Park,_Alaska.jpg" target="_blank" rel="noopener">Aialik Bay</a>，Rac80209，<a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener">CC BY-SA 4.0</a>（已裁剪、缩放）</div>
 <div id="loading"><div><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
 
 <script type="module">
@@ -398,6 +399,7 @@ const tracked = () => bones.filter((b) => b.userData.deform && (b.userData.group
 let trackList = null, trackPts = null, lastTime = 0;
 const VIEWS = {
   boat:  { pos: [34, 3, 6],    target: [0, -1, 1] },
+  half:  { pos: [28, 0.04, 11], target: [0, 0.6, 0] },
   far:   { pos: [95, 7, 60],   target: [0, 2, -4] },
   under: { pos: [22, -9, 14],  target: [0, -4, 0] },
   up:    { pos: [9, -16, 6],   target: [0, -2, 0] },
@@ -512,13 +514,39 @@ function updateBreach(dt) {
   ocean.update(dt);
 }
 
+// 镜头贴近海面（半水半空，水线在画面中部）时，鼠标操作变慢，便于把水线停在想要的位置。
+// OrbitControls 只有一个统一的速度，所以在它更新之后把这一帧的变化按比例缩回去：
+// 上下转动直接改变镜头高度，减得最多；左右转动、缩放、平移减得少一些。
+const ctl = { sph0: new THREE.Spherical(), sph1: new THREE.Spherical(), off: new THREE.Vector3(),
+  target0: new THREE.Vector3(), d: new THREE.Vector3() };
+function updateControls() {
+  const slow = breach.active && ocean.enabled
+    ? 1 - THREE.MathUtils.smoothstep(Math.abs(camera.position.y), 0.2, 2.5) : 0;   // 1 = 正好在海面
+  if (slow <= 0) { controls.update(); return; }
+  ctl.sph0.setFromVector3(ctl.off.copy(camera.position).sub(controls.target));
+  ctl.target0.copy(controls.target);
+  controls.update();
+  const kV = THREE.MathUtils.lerp(1, 0.05, slow), kH = THREE.MathUtils.lerp(1, 0.4, slow);
+  const s0 = ctl.sph0, s1 = ctl.sph1.setFromVector3(ctl.off.copy(camera.position).sub(controls.target));
+  let dTheta = s1.theta - s0.theta;
+  dTheta -= Math.round(dTheta / (2 * Math.PI)) * 2 * Math.PI;
+  s1.theta = s0.theta + dTheta * kH;
+  s1.phi = s0.phi + (s1.phi - s0.phi) * kV;
+  s1.radius = s0.radius + (s1.radius - s0.radius) * kH;
+  ctl.d.copy(controls.target).sub(ctl.target0);                  // 平移
+  ctl.d.multiplyScalar(kH).y *= kV / kH;
+  controls.target.copy(ctl.target0).add(ctl.d);
+  camera.position.copy(controls.target).add(ctl.off.setFromSpherical(s1));
+  camera.lookAt(controls.target);
+}
+
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
   if (breach.active) updateBreach(dt); else animatePose(dt);
-  controls.update();
+  updateControls();
   if (boneLines) { model.updateMatrixWorld(true); if (boneLines.visible) updateSkeletonView(); }
-  renderer.render(scene, camera);
+  if (ocean.enabled) ocean.render(); else renderer.render(scene, camera);
 });
 
 // 供以后开发和调试：在控制台用 whale.bones / whale.byName['Ca10'] 访问骨骼
