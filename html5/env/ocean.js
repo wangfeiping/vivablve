@@ -1,0 +1,692 @@
+// 海洋环境：海面（反射 + 波纹）、天空与云、远处雪山、水下（雾、海面底面、光束、悬浮颗粒）、
+// 浪花（水滴、水雾、泡沫）、鲸鱼身上的水下吸收与焦散。
+//
+// 约定：海面在世界坐标 y = 0，1 单位约 1 米。
+// 用法：
+//   const ocean = new OceanEnvironment({ renderer, scene, camera, sun, base: '.' });
+//   ocean.patchMaterial(whaleMaterial);      // 鲸鱼皮肤：入水部分变暗变蓝、加焦散
+//   ocean.enable() / ocean.disable();
+//   每帧：ocean.track(points, dt)（可选，传入身体上的跟踪点，用于出入水浪花和身上流水）
+//         ocean.update(dt)
+//
+// 资源：Water.js / Sky.js / ImprovedNoise.js 与 textures/waternormals.jpg 来自 three.js（MIT）。
+// 雪山、云、焦散、光束、浪花均为程序生成。
+import * as THREE from 'three';
+import { Water } from 'three/addons/objects/Water.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+
+const SUN_ELEVATION = 22;       // 太阳高度角（度）
+const SUN_AZIMUTH = 215;        // 方位角（度）
+const HAZE = new THREE.Color(0xb9c8d4);          // 远处的雾霾颜色（灰蓝，参照阿拉斯加海湾照片）
+const WATER_COLOR = new THREE.Color(0x0d3346);   // 海水颜色（从上方看）
+const UW_SHALLOW = new THREE.Color(0x1a6e98);    // 水下近海面的雾色
+const UW_DEEP = new THREE.Color(0x03243a);       // 水下深处的雾色
+
+export class OceanEnvironment {
+  constructor({ renderer, scene, camera, sun, base = '.' }) {
+    this.renderer = renderer;
+    this.scene = scene;
+    this.camera = camera;
+    this.sun = sun;
+    this.enabled = false;
+    this.time = 0;
+    this.sunDir = new THREE.Vector3().setFromSphericalCoords(1,
+      THREE.MathUtils.degToRad(90 - SUN_ELEVATION), THREE.MathUtils.degToRad(SUN_AZIMUTH));
+
+    this.root = new THREE.Group();
+    this.root.name = 'ocean-environment';
+    this.root.visible = false;
+    scene.add(this.root);
+
+    this.above = new THREE.Group();      // 只在水面上可见：天空、云、雪山
+    this.below = new THREE.Group();      // 只在水下可见：底面、背景、光束、颗粒
+    this.root.add(this.above, this.below);
+
+    // 所有材质共享的 uniform
+    this.uniforms = {
+      uTime: { value: 0 },
+      uOceanOn: { value: 0 },
+      uWaterColor: { value: UW_SHALLOW.clone() },
+      uCaustic: { value: 1.0 },
+    };
+
+    const loader = new THREE.TextureLoader();
+    this.normals = loader.load(`${base}/textures/waternormals.jpg`, (t) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; });
+    this.normals.wrapS = this.normals.wrapT = THREE.RepeatWrapping;
+
+    this._buildSky();
+    this._buildMountains();
+    this._buildWater();
+    this._buildUnderwater();
+    this.splash = new Splash(this);
+    this.root.add(this.splash.object);
+    this._buildEnvMap();
+  }
+
+  // ---------------------------------------------------------------- 天空与云
+  _buildSky() {
+    const sky = new Sky();
+    sky.scale.setScalar(90000);
+    const u = sky.material.uniforms;
+    u.turbidity.value = 7;
+    u.rayleigh.value = 1.4;
+    u.mieCoefficient.value = 0.005;
+    u.mieDirectionalG.value = 0.82;
+    u.sunPosition.value.copy(this.sunDir);
+    this.sky = sky;
+    this.above.add(sky);
+
+    // 云层：大穹顶上的程序噪声，靠近地平线逐渐淡出
+    const clouds = new THREE.Mesh(
+      new THREE.SphereGeometry(40000, 48, 24, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.ShaderMaterial({
+        uniforms: { uTime: this.uniforms.uTime, uSun: { value: this.sunDir } },
+        vertexShader: /* glsl */`
+          varying vec3 vDir;
+          void main() {
+            vDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }`,
+        fragmentShader: /* glsl */`
+          uniform float uTime; uniform vec3 uSun;
+          varying vec3 vDir;
+          float h(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+          float n2(vec2 p) {
+            vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+            return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + vec2(1, 1)), f.x), f.y);
+          }
+          float fbm(vec2 p) { float s = 0.0, a = 0.5; for (int i = 0; i < 6; i++) { s += a * n2(p); p = p * 2.03 + 17.1; a *= 0.5; } return s; }
+          void main() {
+            if (vDir.y <= 0.0) discard;
+            vec2 uv = vDir.xz / (vDir.y + 0.12) * 1.6 + vec2(uTime * 0.004, uTime * 0.0015);
+            float c = fbm(uv);
+            float cover = smoothstep(0.47, 0.8, c);
+            float thick = smoothstep(0.5, 0.95, fbm(uv * 1.7 + 3.0));
+            float sunLit = 0.5 + 0.5 * max(dot(vDir, uSun), 0.0);
+            vec3 col = mix(vec3(0.93, 0.95, 0.97), vec3(0.58, 0.63, 0.69), thick * 0.8) * (0.85 + 0.25 * sunLit);
+            float a = cover * smoothstep(0.0, 0.18, vDir.y) * 0.92;
+            gl_FragColor = vec4(col * 1.7, a);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }`,
+        side: THREE.BackSide, transparent: true, depthWrite: false,
+      }));
+    clouds.renderOrder = -1;
+    this.clouds = clouds;
+    this.above.add(clouds);
+  }
+
+  // ---------------------------------------------------------------- 远处雪山（程序生成的环形山脉）
+  _buildMountains() {
+    const perlin = new ImprovedNoise();
+    const A = 960, R = 64, r0 = 5200, r1 = 16000;
+    const pos = [], col = [], idx = [];
+    const ridged = (x, z) => {
+      let sum = 0, amp = 1, f = 1 / 1500, w = 1;
+      for (let o = 0; o < 7; o++) {
+        let n = 1 - Math.abs(perlin.noise(x * f, z * f, o * 7.31));
+        n *= n;
+        sum += n * amp * w;
+        w = THREE.MathUtils.clamp(n * 1.4, 0, 1);
+        amp *= 0.5; f *= 2.07;
+      }
+      return sum;
+    };
+    for (let j = 0; j <= R; j++) {
+      const t = j / R;
+      const r = r0 + (r1 - r0) * t * t;
+      for (let i = 0; i <= A; i++) {
+        const th = (i / A) * Math.PI * 2;
+        const x = Math.cos(th) * r, z = Math.sin(th) * r;
+        // 某些方向的山更低更远，留出开阔海面（像照片里的峡湾出口）
+        const sector = 0.15 + 0.85 * THREE.MathUtils.smoothstep(perlin.noise(Math.cos(th) * 1.3, Math.sin(th) * 1.3, 4.2), -0.25, 0.35);
+        const rise = THREE.MathUtils.smoothstep(r, r0, r0 + 2600);
+        const big = 0.6 + 0.5 * perlin.noise(x / 4000, z / 4000, 9.7);
+        let y = rise * sector * big * (ridged(x, z) * 1150 + 80) - 40;
+        if (j === R) y = Math.max(y, 0) * 0.6;
+        pos.push(x, y, z);
+      }
+    }
+    for (let j = 0; j < R; j++) for (let i = 0; i < A; i++) {
+      const a = j * (A + 1) + i, b = a + 1, c = a + A + 1, d = c + 1;
+      idx.push(a, b, c, b, d, c);          // 逆时针（从上往下看）：法线朝上
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    const nrm = geo.attributes.normal;
+    const rock = new THREE.Color(0x474d55), forest = new THREE.Color(0x1f3027), snow = new THREE.Color(0xf2f6fa),
+      shore = new THREE.Color(0x5b5f60), c = new THREE.Color();
+    for (let k = 0; k < pos.length / 3; k++) {
+      const x = pos[k * 3], y = pos[k * 3 + 1], z = pos[k * 3 + 2], ny = nrm.getY(k);
+      const snowLine = 330 + 170 * perlin.noise(x / 900, z / 900, 1.3);
+      const sSnow = THREE.MathUtils.smoothstep(y, snowLine - 80, snowLine + 80) * THREE.MathUtils.smoothstep(ny, 0.32, 0.6);
+      const sForest = (1 - THREE.MathUtils.smoothstep(y, 120, 260)) * THREE.MathUtils.smoothstep(ny, 0.6, 0.85);
+      c.copy(rock).lerp(forest, sForest);
+      if (y < 15) c.lerp(shore, 0.6);
+      c.lerp(snow, sSnow);
+      col.push(c.r, c.g, c.b);
+    }
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    const mtn = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 }));
+    mtn.name = 'mountains';
+    this.mountains = mtn;
+    this.above.add(mtn);
+  }
+
+  // ---------------------------------------------------------------- 海面（从上方看）
+  _buildWater() {
+    const water = new Water(new THREE.PlaneGeometry(30000, 30000), {
+      textureWidth: 1024, textureHeight: 1024,
+      waterNormals: this.normals,
+      sunDirection: this.sunDir.clone(),
+      sunColor: 0xfff4e6,
+      waterColor: WATER_COLOR,
+      distortionScale: 2.2,
+      fog: true,
+      alpha: 0.94,
+    });
+    water.rotation.x = -Math.PI / 2;
+    water.material.transparent = true;
+    water.material.uniforms.size.value = 1.6;
+    water.renderOrder = 1;
+    this.water = water;
+    this.root.add(water);
+  }
+
+  // ---------------------------------------------------------------- 水下
+  _buildUnderwater() {
+    const U = this.uniforms;
+    // 从水下看到的海面：斯涅尔窗（正上方约 48.6° 圆锥内能看到天空），其余为全反射的深蓝
+    this.uwFog = { color: UW_SHALLOW.clone(), density: 0.019 };
+    const surf = new THREE.Mesh(new THREE.PlaneGeometry(30000, 30000), new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: U.uTime, normalSampler: { value: this.normals },
+        uFogColor: { value: this.uwFog.color }, uFogDensity: { value: 0.03 },
+        uSun: { value: this.sunDir },
+      },
+      vertexShader: /* glsl */`
+        varying vec3 vWorld;
+        void main() {
+          vec4 w = modelMatrix * vec4(position, 1.0);
+          vWorld = w.xyz;
+          gl_Position = projectionMatrix * viewMatrix * w;
+        }`,
+      fragmentShader: /* glsl */`
+        uniform float uTime; uniform sampler2D normalSampler; uniform vec3 uFogColor; uniform float uFogDensity; uniform vec3 uSun;
+        varying vec3 vWorld;
+        vec3 nrm(vec2 uv) {
+          vec2 a = uv / 103.0 + vec2(uTime / 17.0, uTime / 29.0);
+          vec2 b = uv / 107.0 - vec2(uTime / -19.0, uTime / 31.0);
+          vec2 c = uv / vec2(8907.0, 9803.0) + vec2(uTime / 101.0, uTime / 97.0);
+          vec2 d = uv / vec2(1091.0, 1027.0) - vec2(uTime / 109.0, uTime / -113.0);
+          vec4 n = texture2D(normalSampler, a) + texture2D(normalSampler, b) + texture2D(normalSampler, c) + texture2D(normalSampler, d);
+          return normalize((n.xzy * 0.5 - 1.0));
+        }
+        void main() {
+          vec3 V = normalize(vWorld - cameraPosition);           // 视线（向上）
+          vec3 n = nrm(vWorld.xz * 3.0);
+          float vy = V.y + n.x * 0.06 + n.z * 0.06;
+          float window = smoothstep(0.62, 0.7, vy);              // cos(48.6°) ≈ 0.66
+          float sparkle = pow(max(0.0, n.x * 0.5 + n.z * 0.5 + 0.5), 6.0);
+          vec3 skyCol = vec3(0.5, 0.78, 0.95) * (0.9 + 1.1 * sparkle);
+          vec3 sunSpot = vec3(1.0, 0.97, 0.9) * pow(max(dot(V, uSun), 0.0), 120.0) * 6.0;
+          vec3 tir = uFogColor * (0.7 + 0.9 * sparkle);          // 全反射：映出水下的蓝
+          vec3 col = mix(tir, skyCol + sunSpot, window);
+          float d = length(vWorld - cameraPosition);
+          col = mix(col, uFogColor, 1.0 - exp(-d * uFogDensity * 0.3));
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      side: THREE.BackSide,
+    }));
+    surf.rotation.x = -Math.PI / 2;
+    surf.position.y = -0.02;
+    this.below.add(surf);
+    this.uwSurface = surf;
+
+    // 水下背景：上亮下暗的渐变球，跟随相机
+    const bg = new THREE.Mesh(new THREE.SphereGeometry(500, 32, 16), new THREE.ShaderMaterial({
+      uniforms: { uFogColor: { value: this.uwFog.color }, uDeep: { value: UW_DEEP } },
+      vertexShader: /* glsl */`varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: /* glsl */`
+        uniform vec3 uFogColor; uniform vec3 uDeep; varying vec3 vDir;
+        void main() {
+          vec3 col = mix(uFogColor, uDeep, smoothstep(0.05, -0.8, vDir.y));
+          col = mix(col, uFogColor * 1.25, smoothstep(0.1, 0.8, vDir.y));
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      side: THREE.BackSide, depthWrite: false, fog: false,
+    }));
+    bg.renderOrder = -2;
+    this.uwBackground = bg;
+    this.below.add(bg);
+
+    // 光束：从海面斜射下来的几道光（加法混合的竖直面片，始终朝向相机）
+    const shaftMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: U.uTime },
+      vertexShader: /* glsl */`
+        varying vec2 vUv; varying vec3 vWorld;
+        void main() {
+          vUv = uv;
+          vec4 w = modelMatrix * vec4(position, 1.0);
+          vWorld = w.xyz;
+          gl_Position = projectionMatrix * viewMatrix * w;
+        }`,
+      fragmentShader: /* glsl */`
+        uniform float uTime; varying vec2 vUv; varying vec3 vWorld;
+        void main() {
+          float fall = pow(vUv.y, 2.2);
+          float flick = 0.65 + 0.35 * sin(uTime * 0.7 + vUv.x * 3.0);
+          float taper = smoothstep(0.0, 0.35 + 0.15 * (1.0 - vUv.y), min(vUv.x, 1.0 - vUv.x));
+          vec3 V = normalize(vWorld - cameraPosition);
+          float d = length(vWorld - cameraPosition);
+          float fade = exp(-d * 0.045)                         // 远处淡出（水的吸收）
+                     * smoothstep(1.0, 0.85, vUv.y)            // 顶端柔和
+                     * pow(1.0 - abs(V.y), 2.0);               // 仰视/俯视时淡出，避免看到面片
+          gl_FragColor = vec4(vec3(0.55, 0.85, 1.0) * taper * fall * flick * fade * 0.32, 1.0);
+        }`,
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+    });
+    this.shafts = [];
+    for (let i = 0; i < 22; i++) {
+      const w = 1 + Math.random() * 3.5, h = 26 + Math.random() * 22;
+      const g = new THREE.PlaneGeometry(w, h);
+      g.translate(0, -h / 2, 0);
+      const m = new THREE.Mesh(g, shaftMat);
+      m.userData.off = new THREE.Vector2((Math.random() - 0.5) * 60, (Math.random() - 0.5) * 60);
+      m.userData.phase = Math.random() * 6.28;
+      m.renderOrder = 3;
+      this.shafts.push(m);
+      this.below.add(m);
+    }
+
+    // 悬浮颗粒（海雪）
+    const N = 1600, p = new Float32Array(N * 3);
+    for (let i = 0; i < N * 3; i++) p[i] = (Math.random() - 0.5) * 50;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+    this.snow = new THREE.Points(g, new THREE.PointsMaterial({
+      color: 0xcfe6f2, size: 0.05, transparent: true, opacity: 0.55, depthWrite: false,
+    }));
+    this.snow.frustumCulled = false;
+    this.below.add(this.snow);
+  }
+
+  // ---------------------------------------------------------------- 环境光照（天空 → PMREM）
+  _buildEnvMap() {
+    const pm = new THREE.PMREMGenerator(this.renderer);
+    const s = new THREE.Scene();
+    const sky = new Sky();
+    sky.scale.setScalar(5000);
+    for (const k of ['turbidity', 'rayleigh', 'mieCoefficient', 'mieDirectionalG']) sky.material.uniforms[k].value = this.sky.material.uniforms[k].value;
+    sky.material.uniforms.sunPosition.value.copy(this.sunDir);
+    s.add(sky);
+    const sea = new THREE.Mesh(new THREE.CircleGeometry(4000, 32), new THREE.MeshBasicMaterial({ color: 0x0b2a3a }));
+    sea.rotation.x = -Math.PI / 2;
+    s.add(sea);
+    this.envMap = pm.fromScene(s, 0.02, 0.1, 10000).texture;
+    pm.dispose();
+  }
+
+  // ---------------------------------------------------------------- 鲸鱼皮肤：水下吸收 + 焦散
+  patchMaterial(material) {
+    const U = this.uniforms;
+    material.onBeforeCompile = (shader) => {
+      Object.assign(shader.uniforms, U);
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vOceanWorld;')
+        .replace('#include <project_vertex>', '#include <project_vertex>\nvOceanWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', `#include <common>
+          varying vec3 vOceanWorld;
+          uniform float uTime; uniform float uOceanOn; uniform vec3 uWaterColor; uniform float uCaustic;
+          vec2 oceanHash(vec2 p) { p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))); return fract(sin(p) * 43758.5453); }
+          float oceanCell(vec2 p, float t) {               // Voronoi F2-F1：越接近 0 越靠近网格边缘
+            vec2 g = floor(p), f = fract(p); float d1 = 8.0, d2 = 8.0;
+            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+              vec2 o = vec2(float(x), float(y));
+              vec2 h = 0.5 + 0.45 * sin(t + 6.2831 * oceanHash(g + o));
+              float d = length(o + h - f);
+              if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+            }
+            return d2 - d1;
+          }
+          float oceanCaustic(vec2 p, float t) {
+            float a = 1.0 - smoothstep(0.0, 0.22, oceanCell(p, t * 0.9));
+            float b = 1.0 - smoothstep(0.0, 0.18, oceanCell(p * 1.63 + 7.3, t * 1.2));
+            return pow(a, 3.0) + 0.6 * pow(b, 3.0);
+          }`)
+        // 在色调映射之前（线性颜色空间）叠加
+        .replace('#include <tonemapping_fragment>', `
+          if (uOceanOn > 0.5 && vOceanWorld.y < 0.0) {
+            float d = -vOceanWorld.y;
+            vec3 nW = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
+            float c = oceanCaustic(vOceanWorld.xz * 0.45, uTime);
+            gl_FragColor.rgb += vec3(0.6, 0.85, 1.0) * c * uCaustic * max(nW.y, 0.0) * exp(-d * 0.1) * 0.35;
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, uWaterColor * 0.4, 1.0 - exp(-d * 0.12));
+          }
+          #include <tonemapping_fragment>`);
+    };
+    material.customProgramCacheKey = () => 'ocean-patched';
+    material.needsUpdate = true;
+  }
+
+  // ---------------------------------------------------------------- 开关
+  enable() {
+    if (this.enabled) return;
+    this.enabled = true;
+    const r = this.renderer, c = this.camera, s = this.scene;
+    this.saved = {
+      background: s.background, fog: s.fog, environment: s.environment, envI: s.environmentIntensity,
+      exposure: r.toneMappingExposure, near: c.near, far: c.far,
+      sunPos: this.sun.position.clone(), sunColor: this.sun.color.clone(), sunI: this.sun.intensity,
+    };
+    s.environment = this.envMap;
+    s.environmentIntensity = 1.4;
+    r.toneMappingExposure = 0.46;
+    c.near = 0.3; c.far = 120000; c.updateProjectionMatrix();
+    this.sun.position.copy(this.sunDir).multiplyScalar(60);
+    this.sun.color.set(0xfff1de);
+    this.sun.intensity = 4.0;
+    this.root.visible = true;
+    this.uniforms.uOceanOn.value = 1;
+    this._underwater = null;
+    this.update(0);
+  }
+
+  disable() {
+    if (!this.enabled) return;
+    this.enabled = false;
+    const r = this.renderer, c = this.camera, s = this.scene, v = this.saved;
+    s.background = v.background; s.fog = v.fog; s.environment = v.environment; s.environmentIntensity = v.envI;
+    r.toneMappingExposure = v.exposure;
+    c.near = v.near; c.far = v.far; c.updateProjectionMatrix();
+    this.sun.position.copy(v.sunPos); this.sun.color.copy(v.sunColor); this.sun.intensity = v.sunI;
+    this.root.visible = false;
+    this.uniforms.uOceanOn.value = 0;
+    this.splash.clear();
+  }
+
+  // 传入身体上的跟踪点（世界坐标），用于出入水的浪花和出水后身上往下淌的水
+  track(points, dt) {
+    if (this.enabled) this.splash.track(points, dt);
+  }
+
+  resetTracking() { this.splash.resetTracking(); }
+
+  update(dt) {
+    if (!this.enabled) return;
+    this.time += dt;
+    this.uniforms.uTime.value = this.time;
+    this.water.material.uniforms.time.value = this.time * 0.6;
+    const cam = this.camera.position;
+    const under = cam.y < 0;
+    if (under !== this._underwater) {
+      this._underwater = under;
+      this.above.visible = !under;
+      this.below.visible = under;
+      this.water.visible = !under;
+      this.scene.fog = under ? new THREE.FogExp2(this.uwFog.color, this.uwFog.density) : new THREE.FogExp2(HAZE, 0.00007);
+      this.scene.background = under ? this.uwFog.color : HAZE;
+      this.renderer.toneMappingExposure = under ? 0.52 : 0.46;
+      // 水下：环境光变弱变蓝，阳光被水吸收
+      this.scene.environmentIntensity = under ? 0.45 : 1.4;
+      this.sun.intensity = under ? 1.8 : 4.0;
+      this.sun.color.set(under ? 0x9fd4ff : 0xfff1de);
+    }
+    if (under) {
+      // 越深越暗
+      const k = THREE.MathUtils.clamp(-cam.y / 45, 0, 1);
+      this.uwFog.color.copy(UW_SHALLOW).lerp(UW_DEEP, k);
+      this.scene.fog.color.copy(this.uwFog.color);
+      this.uniforms.uWaterColor.value.copy(this.uwFog.color);
+      this.uwBackground.position.copy(cam);
+      for (const m of this.shafts) {
+        const o = m.userData.off;
+        let x = m.position.x, z = m.position.z;
+        if (Math.abs(x - cam.x) > 32 || Math.abs(z - cam.z) > 32 || (x === 0 && z === 0)) {
+          x = cam.x + o.x; z = cam.z + o.y;
+        }
+        m.position.set(x + Math.sin(this.time * 0.15 + m.userData.phase) * 0.02, 0, z);
+        m.rotation.set(0, Math.atan2(cam.x - x, cam.z - z), 0);
+        m.rotateX(-0.25);           // 顺着阳光方向略微倾斜
+      }
+      const p = this.snow.geometry.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        let x = p.getX(i) + Math.sin(this.time * 0.3 + i) * 0.002, y = p.getY(i) - dt * 0.05, z = p.getZ(i);
+        x = cam.x + THREE.MathUtils.euclideanModulo(x - cam.x + 25, 50) - 25;
+        y = cam.y + THREE.MathUtils.euclideanModulo(y - cam.y + 25, 50) - 25;
+        z = cam.z + THREE.MathUtils.euclideanModulo(z - cam.z + 25, 50) - 25;
+        p.setXYZ(i, x, Math.min(y, -0.1), z);
+      }
+      p.needsUpdate = true;
+    } else {
+      this.uniforms.uWaterColor.value.copy(UW_SHALLOW);
+      // 天空、云、雪山跟随相机水平移动，保持“无限远”
+      this.sky.position.set(cam.x, 0, cam.z);
+      this.clouds.position.set(cam.x, 0, cam.z);
+    }
+    this.splash.update(dt);
+  }
+}
+
+// ==================================================================== 浪花
+// 三种粒子：水滴（小、亮、受重力）、水雾（大、柔、缓慢扩散）、
+// 以及浮在海面上逐渐散开的白色泡沫。
+class Splash {
+  constructor(env) {
+    this.env = env;
+    this.object = new THREE.Group();
+    const N = this.N = 14000;
+    this.pos = new Float32Array(N * 3);
+    this.vel = new Float32Array(N * 3);
+    this.size = new Float32Array(N);
+    this.alpha = new Float32Array(N);
+    this.soft = new Float32Array(N);
+    this.life = new Float32Array(N);
+    this.maxLife = new Float32Array(N);
+    this.grow = new Float32Array(N);
+    this.a0 = new Float32Array(N);
+    this.drag = new Float32Array(N);
+    this.grav = new Float32Array(N);       // 重力加速度：水滴 -9.8，水雾 -0.3，气泡 +（上浮）
+    this.next = 0;
+    this.pos.fill(-1e6);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
+    g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1));
+    g.setAttribute('aAlpha', new THREE.BufferAttribute(this.alpha, 1));
+    g.setAttribute('aSoft', new THREE.BufferAttribute(this.soft, 1));
+    this.uScale = { value: 800 };
+    this.points = new THREE.Points(g, new THREE.ShaderMaterial({
+      uniforms: { uScale: this.uScale },
+      vertexShader: /* glsl */`
+        attribute float aSize; attribute float aAlpha; attribute float aSoft;
+        uniform float uScale;
+        varying float vAlpha; varying float vSoft;
+        void main() {
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mv;
+          gl_PointSize = aSize * uScale / max(-mv.z, 0.1);
+          vAlpha = aAlpha; vSoft = aSoft;
+        }`,
+      fragmentShader: /* glsl */`
+        varying float vAlpha; varying float vSoft;
+        void main() {
+          float r = length(gl_PointCoord - 0.5) * 2.0;
+          if (r > 1.0) discard;
+          float a = mix(1.0 - smoothstep(0.55, 1.0, r), pow(1.0 - r, 1.6), vSoft) * vAlpha;
+          vec3 col = mix(vec3(0.95, 1.0, 1.05), vec3(0.85, 0.9, 0.95), vSoft);
+          gl_FragColor = vec4(col, a);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      transparent: true, depthWrite: false,
+    }));
+    this.points.frustumCulled = false;
+    this.points.renderOrder = 5;
+    this.object.add(this.points);
+
+    // 泡沫贴图：程序生成的不规则白色斑块
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 256;
+    const ctx = cv.getContext('2d');
+    for (let i = 0; i < 900; i++) {
+      const a = Math.random() * Math.PI * 2, rr = Math.pow(Math.random(), 0.6) * 110;
+      const x = 128 + Math.cos(a) * rr, y = 128 + Math.sin(a) * rr, s = 2 + Math.random() * 9;
+      const gr = ctx.createRadialGradient(x, y, 0, x, y, s);
+      gr.addColorStop(0, `rgba(255,255,255,${0.25 + Math.random() * 0.35})`);
+      gr.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = gr;
+      ctx.beginPath(); ctx.arc(x, y, s, 0, Math.PI * 2); ctx.fill();
+    }
+    const mask = ctx.createRadialGradient(128, 128, 40, 128, 128, 128);
+    mask.addColorStop(0, 'rgba(0,0,0,1)'); mask.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.fillStyle = mask; ctx.fillRect(0, 0, 256, 256);
+    this.foamTex = new THREE.CanvasTexture(cv);
+    this.foamTex.colorSpace = THREE.SRGBColorSpace;
+    this.foams = [];
+    const fg = new THREE.PlaneGeometry(1, 1);
+    fg.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 70; i++) {
+      const m = new THREE.Mesh(fg, new THREE.MeshBasicMaterial({
+        map: this.foamTex, transparent: true, depthWrite: false, opacity: 0, color: new THREE.Color(1.5, 1.55, 1.6),
+      }));
+      m.visible = false;
+      m.position.y = 0.03;
+      m.renderOrder = 2;
+      m.userData = { life: 0, max: 1, r0: 1, r1: 2 };
+      this.foams.push(m);
+      this.object.add(m);
+    }
+    this.nextFoam = 0;
+    this.prev = new Map();
+    this.exitAge = new Map();
+  }
+
+  spawn(x, y, z, vx, vy, vz, size, alpha, soft, life, grow = 0, drag = 0, grav = -9.8) {
+    const i = this.next; this.next = (this.next + 1) % this.N;
+    this.pos[i * 3] = x; this.pos[i * 3 + 1] = y; this.pos[i * 3 + 2] = z;
+    this.vel[i * 3] = vx; this.vel[i * 3 + 1] = vy; this.vel[i * 3 + 2] = vz;
+    this.size[i] = size; this.alpha[i] = alpha; this.a0[i] = alpha; this.soft[i] = soft;
+    this.life[i] = life; this.maxLife[i] = life; this.grow[i] = grow; this.drag[i] = drag; this.grav[i] = grav;
+  }
+
+  foam(x, z, r) {
+    const m = this.foams[this.nextFoam]; this.nextFoam = (this.nextFoam + 1) % this.foams.length;
+    m.position.x = x; m.position.z = z;
+    m.rotation.y = Math.random() * 6.28;
+    m.userData = { life: 0, max: 9 + Math.random() * 5, r0: r, r1: r * (2.2 + Math.random()) };
+    m.visible = true;
+  }
+
+  // 身体某点穿过海面：vy > 0 出水，vy < 0 入水
+  crossing(p, vy) {
+    const s = Math.abs(vy), entering = vy < 0;
+    // 水滴：出水时贴着身体往上冲成水幕；入水时向外溅开成水冠
+    const nd = Math.min(70, Math.floor(s * 5));
+    for (let k = 0; k < nd; k++) {
+      const a = Math.random() * Math.PI * 2, rr = 0.8 + Math.random() * 1.2;
+      const out = entering ? 1.5 + Math.random() * 4.5 : 0.2 + Math.random() * 1.3;
+      const up = entering ? s * (0.25 + Math.random() * 0.8) + 1.5 : s * (0.55 + Math.random() * 0.5);
+      this.spawn(p.x + Math.cos(a) * rr, 0.05, p.z + Math.sin(a) * rr,
+        Math.cos(a) * out, up, Math.sin(a) * out,
+        0.03 + Math.random() * 0.09, 0.6, 0, 3);
+    }
+    // 水雾：大而淡，慢慢散开
+    const nm = Math.min(10, Math.floor(s * 1.0));
+    for (let k = 0; k < nm; k++) {
+      const a = Math.random() * Math.PI * 2, rr = Math.random() * 1.8;
+      this.spawn(p.x + Math.cos(a) * rr, 0.3 + Math.random() * 1.5, p.z + Math.sin(a) * rr,
+        Math.cos(a) * (0.4 + Math.random()), 0.5 + s * Math.random() * 0.3, Math.sin(a) * (0.4 + Math.random()),
+        1.2 + Math.random() * 1.8, 0.13, 1, 2.5 + Math.random() * 2.5, 1.0 + Math.random() * 1.6, 0.9, -0.3);
+    }
+    // 入水带进去的气泡：在水下上浮
+    if (entering) {
+      const nb = Math.min(40, Math.floor(s * 4));
+      for (let k = 0; k < nb; k++) {
+        const a = Math.random() * Math.PI * 2, rr = Math.random() * 2;
+        this.spawn(p.x + Math.cos(a) * rr, -0.3 - Math.random() * 3.5, p.z + Math.sin(a) * rr,
+          (Math.random() - 0.5) * 0.4, 0.2 + Math.random() * 0.4, (Math.random() - 0.5) * 0.4,
+          0.03 + Math.random() * 0.08, 0.7, 0, 4 + Math.random() * 3, 0, 1.2, 1.2);
+      }
+    }
+    if (s > 1.2) this.foam(p.x, p.z, 1.2 + s * 0.35);
+  }
+
+  track(points, dt) {
+    if (dt <= 0) return;
+    points.forEach((p, i) => {
+      const prev = this.prev.get(i);
+      if (prev) {
+        const vy = (p.y - prev.y) / dt;
+        if ((prev.y > 0) !== (p.y > 0)) {
+          this.crossing(p, vy);
+          if (vy > 0) this.exitAge.set(i, 0);
+        }
+        // 刚出水的身体往下淌水
+        const age = this.exitAge.get(i);
+        if (age !== undefined && p.y > 0.3) {
+          this.exitAge.set(i, age + dt);
+          const rate = Math.max(0, 1 - age / 2.2);
+          const n = Math.random() < rate * 0.9 ? 1 + Math.floor(rate * 3) : 0;
+          const vx = (p.x - prev.x) / dt, vz = (p.z - prev.z) / dt;
+          for (let k = 0; k < n; k++) {
+            this.spawn(p.x + (Math.random() - 0.5) * 1.6, p.y - Math.random() * 0.8, p.z + (Math.random() - 0.5) * 1.6,
+              vx * 0.6 + (Math.random() - 0.5), vy * 0.5, vz * 0.6 + (Math.random() - 0.5),
+              0.03 + Math.random() * 0.07, 0.55, 0, 2.5);
+          }
+        }
+        if (p.y < 0) this.exitAge.delete(i);
+        prev.copy(p);
+      } else this.prev.set(i, p.clone());
+    });
+  }
+
+  resetTracking() { this.prev.clear(); this.exitAge.clear(); }
+
+  clear() {
+    this.life.fill(0); this.pos.fill(-1e6);
+    for (const m of this.foams) { m.visible = false; m.userData.life = m.userData.max; }
+    this.resetTracking();
+    this.points.geometry.attributes.position.needsUpdate = true;
+  }
+
+  update(dt) {
+    const cam = this.env.camera, r = this.env.renderer;
+    this.uScale.value = r.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2));
+    const P = this.pos, Vv = this.vel;
+    for (let i = 0; i < this.N; i++) {
+      if (this.life[i] <= 0) continue;
+      this.life[i] -= dt;
+      const soft = this.soft[i] > 0.5;
+      const dr = Math.exp(-this.drag[i] * dt);
+      Vv[i * 3] *= dr; Vv[i * 3 + 2] *= dr;
+      Vv[i * 3 + 1] = (this.drag[i] > 0 ? Vv[i * 3 + 1] * dr : Vv[i * 3 + 1]) + this.grav[i] * dt;
+      P[i * 3] += Vv[i * 3] * dt; P[i * 3 + 1] += Vv[i * 3 + 1] * dt; P[i * 3 + 2] += Vv[i * 3 + 2] * dt;
+      const t = 1 - this.life[i] / this.maxLife[i];
+      if (soft) { this.size[i] += this.grow[i] * dt; this.alpha[i] = this.a0[i] * Math.sin(Math.PI * Math.min(1, t * 1.15)) ; }
+      const bubble = this.grav[i] > 0, y = P[i * 3 + 1];
+      if (bubble) this.alpha[i] = this.a0[i] * Math.min(1, this.life[i]);
+      if (this.life[i] <= 0 || (bubble ? y > -0.05 : y < (soft ? 0.0 : -0.05))) { this.life[i] = 0; P[i * 3 + 1] = -1e6; this.alpha[i] = 0; }
+    }
+    const g = this.points.geometry.attributes;
+    g.position.needsUpdate = g.aSize.needsUpdate = g.aAlpha.needsUpdate = g.aSoft.needsUpdate = true;
+    for (const m of this.foams) {
+      const u = m.userData;
+      if (!m.visible) continue;
+      u.life += dt;
+      const t = u.life / u.max;
+      if (t >= 1) { m.visible = false; continue; }
+      const s = THREE.MathUtils.lerp(u.r0, u.r1, 1 - Math.pow(1 - t, 2)) * 2;
+      m.scale.set(s, 1, s);
+      m.material.opacity = 0.95 * Math.min(1, t * 12) * Math.pow(1 - t, 1.3);
+    }
+  }
+}

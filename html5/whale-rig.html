@@ -18,9 +18,9 @@
   .row label { cursor: pointer; white-space: nowrap; }
   .row input[type=range] { flex: 1; min-width: 0; max-width: 112px; }
   .row output { width: 34px; text-align: right; font-size: 12px; color: #9fb3c4; font-variant-numeric: tabular-nums; }
-  button { font: inherit; color: inherit; background: #1b2e40; border: 1px solid #2d4a63;
+  button, select { font: inherit; color: inherit; background: #1b2e40; border: 1px solid #2d4a63;
     border-radius: 6px; padding: 3px 8px; cursor: pointer; }
-  button:hover { background: #24405a; }
+  button:hover, select:hover { background: #24405a; }
   button:disabled { opacity: .4; cursor: default; background: #1b2e40; }
   .btns { display: flex; gap: 6px; margin-top: 10px; }
   .btns button { flex: 1; }
@@ -81,7 +81,14 @@
   <div class="row"><label for="o-time">时间</label><input type="range" id="o-time" min="0" max="8" step="0.01" value="0"><output id="v-time">0.0s</output></div>
   <div class="row"><label for="o-rate">播放速度</label><input type="range" id="o-rate" min="0.1" max="1.5" step="0.05" value="1"><output id="v-rate">1.00</output></div>
   <div class="row"><label for="o-loop">循环播放</label><input type="checkbox" id="o-loop" checked></div>
-  <div class="row"><label for="o-sea">海面与浪花</label><input type="checkbox" id="o-sea" checked></div>
+  <div class="row"><label for="o-sea">海洋环境</label><input type="checkbox" id="o-sea" checked></div>
+  <div class="row"><label for="o-view">视角</label>
+    <select id="o-view">
+      <option value="boat">船上</option>
+      <option value="far">远景（雪山）</option>
+      <option value="under">水下</option>
+      <option value="up">水下仰视</option>
+    </select></div>
   <div class="btns"><button id="b-exit" disabled>退出动作，回到静止姿势</button></div>
 
   <h2>声音</h2>
@@ -100,6 +107,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { OceanEnvironment } from './env/ocean.js';
 
 const MODEL_URL = './models/humpback-whale-rigged.glb';
 const $ = (id) => document.getElementById(id);
@@ -166,7 +174,7 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
     if (o.isSkinnedMesh) {
       o.castShadow = o.receiveShadow = true;
       o.frustumCulled = false;
-      for (const m of [].concat(o.material)) if (!materials.includes(m)) materials.push(m);
+      for (const m of [].concat(o.material)) if (!materials.includes(m)) { materials.push(m); ocean.patchMaterial(m); }
     }
     if (o.isBone && o.userData.group) {
       const u = o.userData;
@@ -382,63 +390,31 @@ $('b-reset').addEventListener('click', () => {
 // ------------------------------------------------------------ 动作：跃身出海
 // 动画片段 breach 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
 const SKY = new THREE.Color(0x9cc4dc), STUDIO_BG = scene.background.clone();
-const water = new THREE.Mesh(
-  new THREE.PlaneGeometry(600, 600),
-  new THREE.MeshPhysicalMaterial({ color: 0x1f6684, roughness: 0.12, metalness: 0, transparent: true,
-    opacity: 0.72, side: THREE.DoubleSide, depthWrite: false }));
-water.rotation.x = -Math.PI / 2;
-water.renderOrder = 1;
-water.visible = false;
-scene.add(water);
-
-// 浪花：出水、入水时在水面穿越点喷出的水花粒子
-const SPLASH_N = 8000;
-const splashGeo = new THREE.BufferGeometry();
-splashGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(SPLASH_N * 3).fill(-1e6), 3));
-const splash = new THREE.Points(splashGeo, new THREE.PointsMaterial({ color: 0xf4fbff, size: 0.34, transparent: true,
-  opacity: 0.85, depthWrite: false }));
-splash.frustumCulled = false;
-splash.visible = false;
-scene.add(splash);
-const sp = { vel: new Float32Array(SPLASH_N * 3), life: new Float32Array(SPLASH_N), next: 0 };
-const tracked = () => bones.filter((b, i) => b.userData.deform && (b.userData.group === 'skull' ||
-  /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[34]_8_/.test(b.name)));
-let trackList = null;
-const prevY = new Map();
-const _p = new THREE.Vector3();
-function emitSplash(x, z, vy) {
-  const n = Math.min(120, Math.floor(Math.abs(vy) * 10));
-  const pos = splashGeo.attributes.position;
-  for (let k = 0; k < n; k++) {
-    const i = sp.next; sp.next = (sp.next + 1) % SPLASH_N;
-    const a = Math.random() * Math.PI * 2, r = Math.random() * 1.4;
-    pos.setXYZ(i, x + Math.cos(a) * r, 0.05, z + Math.sin(a) * r);
-    const h = 0.8 + Math.random() * 3.5;
-    sp.vel[i * 3] = Math.cos(a) * h; sp.vel[i * 3 + 2] = Math.sin(a) * h;
-    sp.vel[i * 3 + 1] = Math.abs(vy) * (0.6 + Math.random() * 1.0) + 2;
-    sp.life[i] = 2.0 + Math.random() * 1.5;
-  }
+// 海洋环境（海面、天空、雪山、水下、浪花）：见 env/ocean.js
+const ocean = new OceanEnvironment({ renderer, scene, camera, sun, base: '.' });
+// 跟踪身体上的点：用于出入水的浪花和出水后身上的流水
+const tracked = () => bones.filter((b) => b.userData.deform && (b.userData.group === 'skull' ||
+  /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[2345]_\d_/.test(b.name)));
+let trackList = null, trackPts = null, lastTime = 0;
+const VIEWS = {
+  boat:  { pos: [34, 3, 6],    target: [0, -1, 1] },
+  far:   { pos: [95, 7, 60],   target: [0, 2, -4] },
+  under: { pos: [22, -9, 14],  target: [0, -4, 0] },
+  up:    { pos: [9, -16, 6],   target: [0, -2, 0] },
+};
+function setView(name) {
+  const v = VIEWS[name];
+  camera.position.set(...v.pos);
+  controls.target.set(...v.target);
+  controls.update();
 }
-function updateSplash(dt, emit) {
-  const pos = splashGeo.attributes.position;
-  if (emit && dt > 0) {
-    trackList ??= tracked();
-    for (const b of trackList) {
-      b.getWorldPosition(_p);
-      const py = prevY.get(b);
-      if (py !== undefined && (py > 0) !== (_p.y > 0)) emitSplash(_p.x, _p.z, (_p.y - py) / dt);
-      prevY.set(b, _p.y);
-    }
-  } else prevY.clear();
-  for (let i = 0; i < SPLASH_N; i++) {
-    if (sp.life[i] <= 0) continue;
-    sp.life[i] -= dt;
-    sp.vel[i * 3 + 1] -= 9.8 * dt;
-    const y = pos.getY(i) + sp.vel[i * 3 + 1] * dt;
-    if (sp.life[i] <= 0 || y < -0.3) { sp.life[i] = 0; pos.setXYZ(i, 0, -1e6, 0); continue; }
-    pos.setXYZ(i, pos.getX(i) + sp.vel[i * 3] * dt, y, pos.getZ(i) + sp.vel[i * 3 + 2] * dt);
+function setOcean(on) {
+  if (on) { ocean.enable(); }
+  else {
+    ocean.disable();
+    scene.background = SKY;
+    scene.fog = new THREE.Fog(SKY, 60, 400);
   }
-  pos.needsUpdate = true;
 }
 
 const breach = { active: false, playing: false, saved: null };
@@ -456,15 +432,13 @@ function enterBreach() {
   $('o-bones').checked = false; boneLines.visible = jointPts.visible = false;
   model.position.set(0, 0, 0);                    // 动画是绝对坐标：海面 y = 0
   ground.visible = false;
-  scene.background = SKY;
-  scene.fog = new THREE.Fog(SKY, 60, 260);
-  water.visible = splash.visible = $('o-sea').checked;
+  breach.savedEnv = { fog: scene.fog, background: scene.background };
+  setOcean($('o-sea').checked);
+  if (!$('o-sea').checked) sun.position.set(20, 40, 25);
   const sc = sun.shadow.camera;
-  sc.left = sc.bottom = -18; sc.right = sc.top = 18; sc.far = 120; sc.updateProjectionMatrix();
-  sun.position.set(20, 40, 25);
-  controls.target.set(0, -1, 1);
-  camera.position.set(34, 3, 6);
-  controls.update();
+  sc.left = sc.bottom = -18; sc.right = sc.top = 18; sc.far = 160; sc.updateProjectionMatrix();
+  controls.maxDistance = 400;
+  setView($('o-view').value);
   breachAction.reset().play();
   applyLoop();
 }
@@ -476,8 +450,9 @@ function exitBreach() {
   applyPose();                                     // 所有骨骼回到静止姿势（含 root 的位置）
   model.position.copy(restPlacement);
   ground.visible = true;
-  water.visible = splash.visible = false;
+  ocean.disable();
   scene.background = STUDIO_BG; scene.fog = null;
+  controls.maxDistance = radius * 8;
   const sc = sun.shadow.camera;
   sc.left = sc.bottom = -radius * 1.3; sc.right = sc.top = radius * 1.3; sc.far = radius * 8; sc.updateProjectionMatrix();
   sun.position.set(radius * 1.2, radius * 2.5, radius * 1.5);
@@ -508,7 +483,12 @@ $('o-time').addEventListener('input', (e) => {
 });
 $('o-rate').addEventListener('input', (e) => { $('v-rate').textContent = (+e.target.value).toFixed(2); });
 $('o-loop').addEventListener('change', () => { if (breachAction) applyLoop(); });
-$('o-sea').addEventListener('change', (e) => { if (breach.active) water.visible = splash.visible = e.target.checked; });
+$('o-sea').addEventListener('change', (e) => {
+  if (!breach.active) return;
+  setOcean(e.target.checked);
+  if (!e.target.checked) sun.position.set(20, 40, 25);
+});
+$('o-view').addEventListener('change', (e) => { if (breach.active) setView(e.target.value); });
 $('b-exit').addEventListener('click', exitBreach);
 
 function updateBreach(dt) {
@@ -521,7 +501,15 @@ function updateBreach(dt) {
     $('v-time').textContent = breachAction.time.toFixed(1) + 's';
   }
   model.updateMatrixWorld(true);
-  updateSplash(step, breach.playing && water.visible);
+  if (breachAction.time < lastTime) ocean.resetTracking();      // 循环回到开头：不要把瞬移当成出入水
+  lastTime = breachAction.time;
+  if (breach.playing) {
+    trackList ??= tracked();
+    trackPts ??= trackList.map(() => new THREE.Vector3());
+    trackList.forEach((b, i) => b.getWorldPosition(trackPts[i]));
+    ocean.track(trackPts, step);
+  } else ocean.resetTracking();
+  ocean.update(dt);
 }
 
 const clock = new THREE.Clock();
@@ -585,7 +573,7 @@ setInterval(() => {
 }, 100);
 
 window.whale = { get bones() { return bones; }, get byName() { return byName; }, get mixer() { return mixer; },
-  get breachAction() { return breachAction; }, enterBreach, exitBreach, THREE };
+  get breachAction() { return breachAction; }, enterBreach, exitBreach, ocean, setView, THREE };
 </script>
 </body>
 </html>
