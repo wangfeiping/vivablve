@@ -60,6 +60,7 @@
       <option value="0">LOD0（约 2,500 面）</option>
       <option value="1">LOD1（约 800 面）</option>
       <option value="2">LOD2（约 200 面）</option>
+      <option value="3">LOD3（20 面）</option>
     </select></div>
   <div class="row"><label for="o-wire">线框</label><input type="checkbox" id="o-wire"></div>
   <div class="row"><label for="o-bones">骨骼</label><input type="checkbox" id="o-bones" checked></div>
@@ -101,9 +102,9 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const $ = (id) => document.getElementById(id);
-// ?lod=0|1|2 查看鱼群用的三级 LOD（同一套骨骼），不带参数为原始带骨骼模型
+// ?lod=0|1|2|3 查看鱼群用的各级 LOD（同一套骨骼），不带参数为原始带骨骼模型
 const LOD = new URLSearchParams(location.search).get('lod');
-const IS_LOD = ['0', '1', '2'].includes(LOD);
+const IS_LOD = ['0', '1', '2', '3'].includes(LOD);
 const MODEL_URL = IS_LOD ? './models/sardine-fish-lod.glb' : './models/sardine-fish-rigged.glb';
 $('o-lod').value = IS_LOD ? LOD : 'full';
 
@@ -157,7 +158,7 @@ const hiddenGroups = new Set(['root']);
 
 new GLTFLoader().load(MODEL_URL, (gltf) => {
   model = gltf.scene;
-  // LOD 文件里三级网格都在，只留选中的一级
+  // LOD 文件里各级网格都在，只留选中的一级
   let tris = 0;
   model.traverse((o) => {
     if (!o.isSkinnedMesh) return;
