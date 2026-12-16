@@ -54,6 +54,14 @@
   <div class="stat" id="i-stat">–</div>
 
   <h2>显示</h2>
+  <div class="row"><label for="o-lod">模型</label>
+    <select id="o-lod">
+      <option value="full">原始（19,490 面）</option>
+      <option value="0">LOD0（约 2,500 面）</option>
+      <option value="1">LOD1（约 800 面）</option>
+      <option value="2">LOD2（约 200 面）</option>
+    </select></div>
+  <div class="row"><label for="o-wire">线框</label><input type="checkbox" id="o-wire"></div>
   <div class="row"><label for="o-bones">骨骼</label><input type="checkbox" id="o-bones" checked></div>
   <div class="row"><label for="o-skin">皮肤不透明度</label><input type="range" id="o-skin" min="0" max="1" step="0.05" value="0.6"><output id="v-skin">0.60</output></div>
   <div class="row"><label for="o-rotate">自动旋转</label><input type="checkbox" id="o-rotate"></div>
@@ -92,8 +100,12 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-const MODEL_URL = './models/sardine-fish-rigged.glb';
 const $ = (id) => document.getElementById(id);
+// ?lod=0|1|2 查看鱼群用的三级 LOD（同一套骨骼），不带参数为原始带骨骼模型
+const LOD = new URLSearchParams(location.search).get('lod');
+const IS_LOD = ['0', '1', '2'].includes(LOD);
+const MODEL_URL = IS_LOD ? './models/sardine-fish-lod.glb' : './models/sardine-fish-rigged.glb';
+$('o-lod').value = IS_LOD ? LOD : 'full';
 
 const GROUPS = {
   head:     ['头', 0xf2d16b],
@@ -145,6 +157,13 @@ const hiddenGroups = new Set(['root']);
 
 new GLTFLoader().load(MODEL_URL, (gltf) => {
   model = gltf.scene;
+  // LOD 文件里三级网格都在，只留选中的一级
+  let tris = 0;
+  model.traverse((o) => {
+    if (!o.isSkinnedMesh) return;
+    if (IS_LOD && o.name !== `sardine_LOD${LOD}`) { o.visible = false; return; }
+    tris += o.geometry.index ? o.geometry.index.count / 3 : o.geometry.attributes.position.count / 3;
+  });
   const box = new THREE.Box3().setFromObject(model);
   const size = box.getSize(new THREE.Vector3());
   const c = box.getCenter(new THREE.Vector3());
@@ -156,7 +175,7 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
   center.set(0, size.y, 0);
 
   model.traverse((o) => {
-    if (o.isSkinnedMesh) {
+    if (o.isSkinnedMesh && o.visible) {
       o.castShadow = o.receiveShadow = true;
       o.frustumCulled = false;
       for (const m of [].concat(o.material)) if (!materials.includes(m)) materials.push(m);
@@ -175,7 +194,7 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
   buildSkeletonView();
   buildLegend();
   const nDef = bones.filter((b) => b.userData.deform).length;
-  $('i-stat').textContent = `${bones.length} 根骨骼 · ${nDef} 根参与蒙皮 · 全长 ${size.z.toFixed(2)}（模型单位）`;
+  $('i-stat').textContent = `${bones.length} 根骨骼 · ${nDef} 根参与蒙皮 · ${Math.round(tris).toLocaleString('zh-CN')} 三角面 · 全长 ${size.z.toFixed(2)}（模型单位）`;
 
   ground.scale.setScalar(radius * 20);
   grid = new THREE.GridHelper(radius * 6, 30, 0x88aacc, 0x88aacc);
@@ -360,6 +379,12 @@ $('o-skin').addEventListener('input', (e) => setSkinOpacity(+e.target.value));
 $('o-bones').addEventListener('change', (e) => { boneLines.visible = jointPts.visible = e.target.checked; });
 $('o-rotate').addEventListener('change', (e) => { controls.autoRotate = e.target.checked; });
 $('o-view').addEventListener('change', (e) => setView(e.target.value));
+$('o-wire').addEventListener('change', (e) => { for (const m of materials) m.wireframe = e.target.checked; });
+$('o-lod').addEventListener('change', (e) => {
+  const url = new URL(location.href);
+  if (e.target.value === 'full') url.searchParams.delete('lod'); else url.searchParams.set('lod', e.target.value);
+  location.href = url;                                   // 换模型直接重新加载页面
+});
 const FMT = {
   freq: (v) => (+v).toFixed(1) + ' Hz', amp: (v) => (+v).toFixed(2), wave: (v) => (+v).toFixed(2),
   turn: (v) => v + '°', pec: (v) => v + '°',
