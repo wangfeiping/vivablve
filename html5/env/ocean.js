@@ -206,7 +206,9 @@ export class OceanEnvironment {
   // ---------------------------------------------------------------- 水下
   _buildUnderwater() {
     const U = this.uniforms;
-    // 从水下看到的海面：斯涅尔窗（正上方约 48.6° 圆锥内能看到天空），其余为全反射的深蓝
+    // 从水下看到的海面：每个像素用多层波浪的法线做真实折射——
+    //   折射光线能出水的地方看到天空（正上方约 48.6° 的“斯涅尔窗”，被波浪打碎成亮斑），
+    //   出不去的地方发生全反射，映出下面深蓝的海水；太阳经波面折射形成闪烁的亮点。
     this.uwFog = { color: UW_SHALLOW.clone(), density: 0.019 };
     this.fogAbove = new THREE.FogExp2(HAZE, 0.00007);
     this.fogBelow = new THREE.FogExp2(0xffffff, this.uwFog.density);
@@ -214,8 +216,8 @@ export class OceanEnvironment {
     const surf = new THREE.Mesh(new THREE.PlaneGeometry(30000, 30000), new THREE.ShaderMaterial({
       uniforms: {
         uTime: U.uTime, normalSampler: { value: this.normals },
-        uFogColor: { value: this.uwFog.color }, uFogDensity: { value: 0.03 },
-        uSun: { value: this.sunDir },
+        uFogColor: { value: this.uwFog.color }, uFogDensity: { value: this.uwFog.density },
+        uDeep: { value: UW_DEEP }, uSun: { value: this.sunDir },
       },
       vertexShader: /* glsl */`
         varying vec3 vWorld;
@@ -225,28 +227,38 @@ export class OceanEnvironment {
           gl_Position = projectionMatrix * viewMatrix * w;
         }`,
       fragmentShader: /* glsl */`
-        uniform float uTime; uniform sampler2D normalSampler; uniform vec3 uFogColor; uniform float uFogDensity; uniform vec3 uSun;
+        uniform float uTime; uniform sampler2D normalSampler; uniform vec3 uFogColor, uDeep, uSun; uniform float uFogDensity;
         varying vec3 vWorld;
-        vec3 nrm(vec2 uv) {
-          vec2 a = uv / 103.0 + vec2(uTime / 17.0, uTime / 29.0);
-          vec2 b = uv / 107.0 - vec2(uTime / -19.0, uTime / 31.0);
-          vec2 c = uv / vec2(8907.0, 9803.0) + vec2(uTime / 101.0, uTime / 97.0);
-          vec2 d = uv / vec2(1091.0, 1027.0) - vec2(uTime / 109.0, uTime / -113.0);
-          vec4 n = texture2D(normalSampler, a) + texture2D(normalSampler, b) + texture2D(normalSampler, c) + texture2D(normalSampler, d);
-          return normalize((n.xzy * 0.5 - 1.0));
+        vec2 tn(vec2 uv) { return texture2D(normalSampler, uv).rg * 2.0 - 1.0; }
+        // 海面法线（朝上）：长涌浪 + 中等波 + 细碎波纹，各自朝不同方向移动
+        vec3 waveNormal(vec2 p, float fade) {
+          vec2 g = tn(p / 23.0 + vec2(0.011, 0.007) * uTime) * 1.0
+                 + tn(p / 7.3 + vec2(-0.021, 0.016) * uTime) * 0.8
+                 + tn(p / 2.6 + vec2(0.035, -0.028) * uTime) * 0.55 * fade
+                 + tn(p / 0.9 + vec2(-0.05, -0.043) * uTime) * 0.3 * fade;
+          return normalize(vec3(g.x * 0.3, 1.0, g.y * 0.3));
         }
         void main() {
-          vec3 V = normalize(vWorld - cameraPosition);           // 视线（向上）
-          vec3 n = nrm(vWorld.xz * 3.0);
-          float vy = V.y + n.x * 0.06 + n.z * 0.06;
-          float window = smoothstep(0.62, 0.7, vy);              // cos(48.6°) ≈ 0.66
-          float sparkle = pow(max(0.0, n.x * 0.5 + n.z * 0.5 + 0.5), 6.0);
-          vec3 skyCol = vec3(0.5, 0.78, 0.95) * (0.9 + 1.1 * sparkle);
-          vec3 sunSpot = vec3(1.0, 0.97, 0.9) * pow(max(dot(V, uSun), 0.0), 120.0) * 6.0;
-          vec3 tir = uFogColor * (0.7 + 0.9 * sparkle);          // 全反射：映出水下的蓝
-          vec3 col = mix(tir, skyCol + sunSpot, window);
-          float d = length(vWorld - cameraPosition);
-          col = mix(col, uFogColor, 1.0 - exp(-d * uFogDensity * 0.3));
+          vec3 D = vWorld - cameraPosition;
+          float dist = length(D);
+          vec3 V = D / dist;                                      // 视线（向上）
+          float fade = exp(-dist * 0.04);                         // 远处细波纹会闪烁，逐渐去掉
+          vec3 N = waveNormal(vWorld.xz, fade);
+          vec3 T = refract(V, -N, 1.333);                         // 水 → 空气
+          vec3 R = reflect(V, -N);                                // 全反射 / 部分反射（向下）
+          // 反射：反射光线近乎水平时看到的就是远处的水色（与下方开阔水域一致），越往下越暗
+          vec3 refl = mix(uFogColor, mix(uFogColor, uDeep, 0.5) * 0.8, smoothstep(0.0, 0.8, -R.y));
+          vec3 col = refl;
+          if (dot(T, T) > 0.0) {
+            float cosT = max(dot(T, N), 0.0);
+            float F = 0.02 + 0.98 * pow(1.0 - cosT, 5.0);         // 接近临界角时反射迅速增强
+            vec3 sky = mix(vec3(0.75, 0.92, 1.1), vec3(0.35, 0.62, 1.05), pow(max(T.y, 0.0), 0.5)) * 1.35;
+            float sunDot = max(dot(T, uSun), 0.0);
+            vec3 sun = vec3(1.0, 0.96, 0.88) * (pow(sunDot, 400.0) * 60.0 + pow(sunDot, 40.0) * 2.5);
+            col = mix(sky + sun, refl, F);
+          }
+          // 水对光的吸收：距离越远越接近水色，远处与下方的水自然衔接，没有硬边
+          col = mix(uFogColor, col, exp(-dist * uFogDensity));
           gl_FragColor = vec4(col, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -645,6 +657,10 @@ class Splash {
           gl_Position = projectionMatrix * mv;
           gl_PointSize = aSize * uScale / max(-mv.z, 0.1);
           vAlpha = aAlpha; vSoft = aSoft;
+          // 粒子画成整块方片、深度只有一个，挡不住时会从海面边缘露出来：
+          // 镜头在水下时不画水面以上的粒子，镜头在水上时不画水下的粒子（气泡）
+          float wy = (modelMatrix * vec4(position, 1.0)).y;
+          if ((cameraPosition.y < 0.0 && wy > 0.02) || (cameraPosition.y >= 0.0 && wy < -0.05)) gl_PointSize = 0.0;
         }`,
       fragmentShader: /* glsl */`
         varying float vAlpha; varying float vSoft;
