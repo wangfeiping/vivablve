@@ -1,0 +1,20 @@
+# 模型来源
+
+## humpback-whale.glb — 座头鲸
+
+- **来源**：Grab3D「Humpback Whale」 https://grab3d.com/models/animals/humpback-whale/
+- **授权**：CC0 1.0
+- `humpback-whale-rigged.glb` 是在它上面由 `tools/build_whale_rig.py` 加骨骼生成的
+
+## sardine-fish.glb — 沙丁鱼
+
+- **来源**：Mint 免费模型库「Sardine Fish」 https://mint.gg/free-3d-models/sardine-fish
+  （下载地址 https://mint.gg/free-3d-models/download/sardine-fish ，原始 GLB，未改动）
+- **作者**：页面未署名个人作者，由 Mint 生成，创建日期 2026-12-05
+- **授权**：CC0 1.0 Universal（https://creativecommons.org/publicdomain/zero/1.0/ ），
+  网格和 3 张贴图都在内；可商用、可修改、可再发布，不要求署名
+- **下载日期**：2026-12-17（1,969,912 字节，SHA-1 f098a74051dcf8e8ce5a18085a3e51320627c534）
+- **内容**：glTF 2.0 二进制，1 个网格（13,534 顶点 / 19,490 三角面），1 个 PBR 材质，
+  3 张内嵌 JPEG 贴图（颜色、金属度/粗糙度、法线）；静态网格，没有骨骼和动画
+- **坐标**：Y 轴向上，鱼身沿 Z 轴，包围盒约 0.36 × 0.61 × 1.89（文件单位，不是真实尺寸，
+  真实沙丁鱼约 0.15–0.25 m，用到场景里需要缩放）

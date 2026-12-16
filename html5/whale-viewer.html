@@ -43,7 +43,12 @@
 <canvas id="view"></canvas>
 
 <div class="panel">
-  <h1>座头鲸 · 精细模型</h1>
+  <h1 id="i-title">座头鲸 · 精细模型</h1>
+  <div class="row"><label for="o-model">模型</label>
+    <select id="o-model">
+      <option value="whale">座头鲸</option>
+      <option value="sardine">沙丁鱼</option>
+    </select></div>
   <dl>
     <dt>顶点</dt><dd id="i-verts">–</dd>
     <dt>三角面</dt><dd id="i-tris">–</dd>
@@ -67,7 +72,7 @@
   <div class="hint">左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 双击聚焦到该点</div>
 </div>
 
-<div class="credit">模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）</div>
+<div class="credit" id="i-credit">模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）</div>
 
 <div id="loading"><div class="box"><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
 
@@ -77,7 +82,19 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-const MODEL_URL = './models/humpback-whale.glb';
+// 可查看的模型；页面地址加 ?model=sardine 可直接打开沙丁鱼
+const MODELS = {
+  whale: {
+    url: './models/humpback-whale.glb',
+    title: '座头鲸 · 精细模型',
+    credit: '模型：<a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）',
+  },
+  sardine: {
+    url: './models/sardine-fish.glb',
+    title: '沙丁鱼 · 原始模型',
+    credit: '模型：<a href="https://mint.gg/free-3d-models/sardine-fish" target="_blank" rel="noopener">Mint Sardine Fish</a>（CC0）',
+  },
+};
 const $ = (id) => document.getElementById(id);
 
 const canvas = $('view');
@@ -143,91 +160,142 @@ window.addEventListener('resize', resize);
 resize();
 
 const loader = new GLTFLoader();
-loader.load(MODEL_URL, (gltf) => {
-  model = gltf.scene;
+let loadSeq = 0;
 
-  // 居中：底部贴地，水平居中
-  const box = new THREE.Box3().setFromObject(model);
-  const size = box.getSize(new THREE.Vector3());
-  const center = box.getCenter(new THREE.Vector3());
-  model.position.set(-center.x, -box.min.y, -center.z);
-  scene.add(model);
-  radius = size.length() / 2;
-
-  let verts = 0, tris = 0;
-  const textures = new Set();
-  model.traverse((o) => {
-    if (!o.isMesh) return;
-    o.castShadow = true;
-    o.receiveShadow = true;
-    const g = o.geometry;
-    verts += g.attributes.position.count;
-    tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
-    for (const m of [].concat(o.material)) {
-      if (materials.includes(m)) continue;
-      m.userData.maps = {};
-      for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap']) {
-        if (m[k]) { textures.add(m[k]); m.userData.maps[k] = m[k]; m[k].anisotropy = renderer.capabilities.getMaxAnisotropy(); }
+// 卸下当前模型，释放显存
+function unloadModel() {
+  if (model) {
+    scene.remove(model);
+    model.traverse((o) => {
+      if (!o.isMesh) return;
+      o.geometry.dispose();
+      for (const m of [].concat(o.material)) {
+        for (const t of Object.values(m.userData.maps || {})) t.dispose();
+        m.dispose();
       }
-      materials.push(m);
-    }
-  });
-
-  const fmt = (n) => Math.round(n).toLocaleString('zh-CN');
-  $('i-verts').textContent = fmt(verts);
-  $('i-tris').textContent = fmt(tris);
-  $('i-tex').textContent = [...textures].map((t) => t.image ? `${t.image.width}²` : '?').join(' / ') || '无';
-  const dims = [size.z, size.x, size.y].map((v) => v.toFixed(2)).join(' × ');
-  $('i-size').textContent = dims;
-
-  // 地面、网格、灯光按模型尺寸摆放
-  ground.scale.setScalar(radius * 20);
-  grid = new THREE.GridHelper(radius * 6, 30, 0x88aacc, 0x88aacc);
-  grid.material.transparent = true;
-  grid.position.y = 0.001;
-  scene.add(grid);
-  sun.position.set(radius * 1.2, radius * 2.5, radius * 1.5);
-  const sc = sun.shadow.camera;
-  sc.left = sc.bottom = -radius * 1.3; sc.right = sc.top = radius * 1.3;
-  sc.near = 0.1; sc.far = radius * 8;
-  sc.updateProjectionMatrix();
-
-  // 初始视角：斜前方
-  controls.target.set(0, size.y * 0.45, 0);
-  camera.position.set(radius * 1.9, radius * 0.8, radius * 1.6);
-  camera.near = radius / 100; camera.far = radius * 50;
-  camera.updateProjectionMatrix();
-  controls.minDistance = radius * 0.15;
-  controls.maxDistance = radius * 8;
-  controls.update();
-  home = { pos: camera.position.clone(), target: controls.target.clone() };
-
-  applyEnv($('o-env').value);
-  $('loading').style.display = 'none';
-}, (ev) => {
-  if (ev.lengthComputable) {
-    const p = ev.loaded / ev.total;
-    $('l-fill').style.width = (p * 100).toFixed(0) + '%';
-    $('l-text').textContent = `正在加载模型… ${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB`;
+    });
+    model = null;
   }
-}, (err) => {
-  console.error(err);
-  const hint = location.protocol === 'file:'
-    ? '请通过本地 HTTP 服务打开本页（例如运行 python3 html5/tools/serve.py），浏览器不允许 file:// 加载模块和模型。'
-    : String(err && err.message || err);
-  $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
-});
+  materials = [];
+  if (grid) { scene.remove(grid); grid.geometry.dispose(); grid.material.dispose(); grid = null; }
+  home = null;
+}
+
+function loadModel(key) {
+  const def = MODELS[key];
+  const seq = ++loadSeq;
+  unloadModel();
+  $('i-title').textContent = def.title;
+  $('i-credit').innerHTML = def.credit;
+  for (const id of ['i-verts', 'i-tris', 'i-tex', 'i-size']) $(id).textContent = '–';
+  $('loading').innerHTML = '<div class="box"><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div>';
+  $('loading').style.display = '';
+  loader.load(def.url, (gltf) => {
+    if (seq !== loadSeq) return; // 加载期间又切换了模型
+    model = gltf.scene;
+
+    // 居中：底部贴地，水平居中
+    const box = new THREE.Box3().setFromObject(model);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    model.position.set(-center.x, -box.min.y, -center.z);
+    scene.add(model);
+    radius = size.length() / 2;
+
+    let verts = 0, tris = 0;
+    const textures = new Set();
+    model.traverse((o) => {
+      if (!o.isMesh) return;
+      o.castShadow = true;
+      o.receiveShadow = true;
+      const g = o.geometry;
+      verts += g.attributes.position.count;
+      tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
+      for (const m of [].concat(o.material)) {
+        if (materials.includes(m)) continue;
+        m.userData.maps = {};
+        for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap']) {
+          if (m[k]) { textures.add(m[k]); m.userData.maps[k] = m[k]; m[k].anisotropy = renderer.capabilities.getMaxAnisotropy(); }
+        }
+        materials.push(m);
+      }
+    });
+
+    const fmt = (n) => Math.round(n).toLocaleString('zh-CN');
+    $('i-verts').textContent = fmt(verts);
+    $('i-tris').textContent = fmt(tris);
+    $('i-tex').textContent = [...textures].map((t) => t.image ? `${t.image.width}²` : '?').join(' / ') || '无';
+    const dims = [size.z, size.x, size.y].map((v) => v.toFixed(2)).join(' × ');
+    $('i-size').textContent = dims;
+
+    // 地面、网格、灯光按模型尺寸摆放
+    ground.scale.setScalar(radius * 20);
+    grid = new THREE.GridHelper(radius * 6, 30, 0x88aacc, 0x88aacc);
+    grid.material.transparent = true;
+    grid.position.y = 0.001;
+    scene.add(grid);
+    sun.position.set(radius * 1.2, radius * 2.5, radius * 1.5);
+    const sc = sun.shadow.camera;
+    sc.left = sc.bottom = -radius * 1.3; sc.right = sc.top = radius * 1.3;
+    sc.near = 0.1; sc.far = radius * 8;
+    sc.updateProjectionMatrix();
+
+    // 初始视角：斜前方
+    controls.target.set(0, size.y * 0.45, 0);
+    camera.position.set(radius * 1.9, radius * 0.8, radius * 1.6);
+    camera.near = radius / 100; camera.far = radius * 50;
+    camera.updateProjectionMatrix();
+    controls.minDistance = radius * 0.15;
+    controls.maxDistance = radius * 8;
+    controls.update();
+    home = { pos: camera.position.clone(), target: controls.target.clone() };
+
+    // 沿用当前的线框 / 贴图 / 网格开关
+    for (const m of materials) m.wireframe = $('o-wire').checked;
+    if (!$('o-tex').checked) setTextures(false);
+    grid.visible = ground.visible = $('o-grid').checked;
+
+    applyEnv($('o-env').value);
+    $('loading').style.display = 'none';
+  }, (ev) => {
+    if (seq !== loadSeq) return;
+    if (ev.lengthComputable) {
+      const p = ev.loaded / ev.total;
+      $('l-fill').style.width = (p * 100).toFixed(0) + '%';
+      $('l-text').textContent = `正在加载模型… ${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB`;
+    }
+  }, (err) => {
+    if (seq !== loadSeq) return;
+    console.error(err);
+    const hint = location.protocol === 'file:'
+      ? '请通过本地 HTTP 服务打开本页（例如运行 python3 html5/tools/serve.py），浏览器不允许 file:// 加载模块和模型。'
+      : String(err && err.message || err);
+    $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
+  });
+}
+
+function setTextures(on) {
+  for (const m of materials) {
+    for (const [k, t] of Object.entries(m.userData.maps)) m[k] = on ? t : null;
+    m.needsUpdate = true;
+  }
+}
+
+const initKey = new URLSearchParams(location.search).get('model');
+$('o-model').value = MODELS[initKey] ? initKey : 'whale';
+loadModel($('o-model').value);
 
 // 控件
+$('o-model').addEventListener('change', (e) => {
+  const url = new URL(location.href);
+  if (e.target.value === 'whale') url.searchParams.delete('model'); else url.searchParams.set('model', e.target.value);
+  history.replaceState(null, '', url);
+  loadModel(e.target.value);
+});
 $('o-env').addEventListener('change', (e) => applyEnv(e.target.value));
 $('o-rotate').addEventListener('change', (e) => { controls.autoRotate = e.target.checked; });
 $('o-wire').addEventListener('change', (e) => { for (const m of materials) m.wireframe = e.target.checked; });
-$('o-tex').addEventListener('change', (e) => {
-  for (const m of materials) {
-    for (const [k, t] of Object.entries(m.userData.maps)) m[k] = e.target.checked ? t : null;
-    m.needsUpdate = true;
-  }
-});
+$('o-tex').addEventListener('change', (e) => setTextures(e.target.checked));
 $('o-grid').addEventListener('change', (e) => { if (grid) grid.visible = e.target.checked; ground.visible = e.target.checked; });
 $('b-reset').addEventListener('click', () => {
   if (!home) return;
