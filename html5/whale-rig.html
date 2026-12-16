@@ -12,7 +12,13 @@
   .panel { position: fixed; top: 12px; left: 12px; width: 264px; max-height: calc(100% - 24px); overflow-y: auto; overflow-x: hidden;
     box-sizing: border-box; padding: 12px 14px; background: rgba(12, 24, 36, .8);
     border: 1px solid rgba(255,255,255,.08); border-radius: 10px; backdrop-filter: blur(6px); user-select: none; }
-  .panel h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+  .panel h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #b-collapse { font-size: 12px; padding: 1px 8px; }
+  body.collapsed .panel { width: auto; padding: 0; background: none; border: none; backdrop-filter: none; }
+  body.collapsed .panel h1 { margin: 0; }
+  body.collapsed .panel h1 > span, body.collapsed .panel > :not(h1),
+  body.collapsed .credit, body.collapsed #tip { display: none !important; }
+  body.no-credit .credit { display: none; }
   .panel h2 { margin: 12px 0 4px; font-size: 12px; font-weight: 600; color: #9fb3c4; letter-spacing: .05em; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 5px 0; }
   .row label { cursor: pointer; white-space: nowrap; }
@@ -53,7 +59,7 @@
 <canvas id="view"></canvas>
 
 <div class="panel">
-  <h1>座头鲸 · 骨骼</h1>
+  <h1><span>座头鲸</span><button id="b-collapse" title="收起控制面板">收起</button></h1>
   <div class="stat" id="i-stat">–</div>
 
   <h2>显示</h2>
@@ -100,6 +106,7 @@
   <div class="hint">当地太阳时（12:00 太阳最高）· 北纬 59.9°、8 月下旬、满月 · 流逝速度：每秒走过的分钟数 · 需开启海洋环境</div>
 
   <h2>声音</h2>
+  <div class="row"><label for="o-credit">隐藏开源信息</label><input type="checkbox" id="o-credit"></div>
   <div class="row"><span>座头鲸叫声</span><button id="b-call">▶ 播放</button></div>
   <div class="row"><label for="o-vol">音量</label><input type="range" id="o-vol" min="0" max="4" step="0.1" value="1"><output id="v-vol">1.0×</output></div>
   <div class="stat" id="i-call">座头鲸歌声录音（CC0）· 37.9 秒</div>
@@ -408,6 +415,13 @@ $('b-pose').addEventListener('click', () => {
 $('b-reset').addEventListener('click', () => {
   if (!home) return;
   camera.position.copy(home.pos); controls.target.copy(home.target); controls.update();
+});
+$('o-credit').addEventListener('change', (e) => document.body.classList.toggle('no-credit', e.target.checked));
+// 收起控制面板：只留标题栏，同时隐藏右下角的开源引用信息
+$('b-collapse').addEventListener('click', (e) => {
+  const collapsed = document.body.classList.toggle('collapsed');
+  e.currentTarget.textContent = collapsed ? '展开' : '收起';
+  e.currentTarget.title = collapsed ? '展开控制面板' : '收起控制面板';
 });
 
 // ------------------------------------------------------------ 动作：跃身出海
