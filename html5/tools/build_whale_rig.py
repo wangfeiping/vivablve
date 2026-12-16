@@ -12,7 +12,8 @@
        胸鳍：肩胛骨 → 肱骨 → 桡骨 / 尺骨 → 腕骨 → 指骨 II–V（逐节）
      尾鳍、背鳍内部没有骨骼，不设骨头。
   3. 自动计算蒙皮权重（每顶点最多 4 根骨头）
-  4. 导出 GLB，并在每个关节节点 extras 中写入中文名、分组、骨尾坐标、是否参与蒙皮
+  4. 烘焙动作（定义见 whale_actions.py，例如 breach 跃身出海），导出为 glTF 动画片段
+  5. 导出 GLB，并在每个关节节点 extras 中写入中文名、分组、骨尾坐标、是否参与蒙皮
 
 骨骼命名用 _L / _R 后缀（不用 .L：three.js 加载 glTF 时会删除节点名中的“.”）。
 
@@ -20,6 +21,7 @@
 导出到 glTF 后：头朝 +Z，+X 仍为左侧，Y 向上。
 """
 import bpy
+import os
 import sys
 import json
 import math
@@ -296,10 +298,25 @@ used = {mesh_ob.vertex_groups[g.group].name for v in mesh_ob.data.vertices for g
 print(f'[rig] 实际影响网格的骨骼: {len(used)} / {n_def}；未影响: '
       f'{sorted(n for n, m in META.items() if m["deform"] and n not in used)}')
 
+# ---------------------------------------------------------------- 动作
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import whale_actions  # noqa: E402
+
+ctx = {
+    'com': spine_pt(frac_y(0.40)),                    # 转动中心：重心附近的脊柱点
+    'spine': [d[0] for d in vert_defs],               # C1 … Ca21
+    'fin_parts': {s: [n for n, m in META.items() if n.endswith('_' + s) and m['group'] in ('carpus', 'digit')]
+                  for s in ('L', 'R')},
+}
+actions = whale_actions.bake_all(arm_ob, ctx, scene)
+for name, length, nf in actions:
+    print(f'[rig] 动作 {name}: {length:.1f} 秒，{nf} 帧 @ {whale_actions.FPS} fps')
+
 # ---------------------------------------------------------------- 导出
 bpy.ops.export_scene.gltf(
     filepath=DST, export_format='GLB', export_yup=True,
-    export_skins=True, export_def_bones=False, export_animations=False,
+    export_skins=True, export_def_bones=False,
+    export_animations=True, export_animation_mode='ACTIONS', export_force_sampling=True,
     export_image_format='AUTO', export_extras=False,
 )
 
@@ -321,6 +338,8 @@ for node in gj['nodes']:
 gj['asset']['extras'] = {
     'model_source': 'Grab3D "Humpback Whale" https://grab3d.com/models/animals/humpback-whale/ (CC0 1.0)',
     'rig': 'html5/tools/build_whale_rig.py — anatomical humpback skeleton (C7 T14 L10 Ca21)',
+    'actions': {name: {'duration': length, 'fps': whale_actions.FPS, 'water_level_y': 0.0}
+                for name, length, _ in actions},
 }
 js = json.dumps(gj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 js += b' ' * (-len(js) % 4)

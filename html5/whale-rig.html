@@ -21,6 +21,7 @@
   button { font: inherit; color: inherit; background: #1b2e40; border: 1px solid #2d4a63;
     border-radius: 6px; padding: 3px 8px; cursor: pointer; }
   button:hover { background: #24405a; }
+  button:disabled { opacity: .4; cursor: default; background: #1b2e40; }
   .btns { display: flex; gap: 6px; margin-top: 10px; }
   .btns button { flex: 1; }
   #legend { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; font-size: 12px; }
@@ -38,6 +39,8 @@
   #loading .bar { width: 220px; height: 4px; margin-top: 8px; background: #1b2e40; border-radius: 2px; overflow: hidden; }
   #loading .fill { height: 100%; width: 0; background: #5fb2e8; transition: width .15s; }
   #error { color: #ff8a80; max-width: 420px; text-align: center; }
+  .off { opacity: .4; pointer-events: none; }
+  #b-breach { min-width: 76px; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -60,6 +63,7 @@
   <div id="legend"></div>
 
   <h2>测试动作</h2>
+  <div id="tests">
   <div class="row"><label for="o-swim">游动</label><input type="checkbox" id="o-swim"></div>
   <div class="row"><label for="o-speed">游动速度</label><input type="range" id="o-speed" min="0.2" max="2" step="0.1" value="1"><output id="v-speed">1.0</output></div>
   <div class="row"><label for="o-jaw">张嘴</label><input type="range" id="o-jaw" min="0" max="30" step="1" value="0"><output id="v-jaw">0°</output></div>
@@ -70,6 +74,15 @@
     <button id="b-pose">恢复静止姿势</button>
     <button id="b-reset">重置视角</button>
   </div>
+  </div>
+
+  <h2>动作：跃身出海</h2>
+  <div class="row"><span>播放</span><button id="b-breach">▶ 播放</button></div>
+  <div class="row"><label for="o-time">时间</label><input type="range" id="o-time" min="0" max="8" step="0.01" value="0"><output id="v-time">0.0s</output></div>
+  <div class="row"><label for="o-rate">播放速度</label><input type="range" id="o-rate" min="0.1" max="1.5" step="0.05" value="1"><output id="v-rate">1.00</output></div>
+  <div class="row"><label for="o-loop">循环播放</label><input type="checkbox" id="o-loop" checked></div>
+  <div class="row"><label for="o-sea">海面与浪花</label><input type="checkbox" id="o-sea" checked></div>
+  <div class="btns"><button id="b-exit" disabled>退出动作，回到静止姿势</button></div>
   <div class="hint">鼠标停在骨头上显示名称 · 左键旋转 · 右键平移 · 滚轮缩放</div>
 </div>
 
@@ -130,6 +143,7 @@ addEventListener('resize', resize);
 resize();
 
 let model, materials = [], bones = [], byName = {}, home, radius = 1;
+let mixer, breachAction, restPlacement;
 let boneLines, jointPts;
 const hiddenGroups = new Set();
 
@@ -154,6 +168,7 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
       const tailWorld = new THREE.Vector3(...u.tail).applyMatrix4(model.matrixWorld);
       u.tailLocal = o.worldToLocal(tailWorld.clone());
       u.restQuat = o.quaternion.clone();
+      u.restPos = o.position.clone();
       // 父骨骼静止姿势的世界旋转：用来把“世界坐标里的旋转轴”换算到父骨骼坐标系
       u.parentRestWorldQuat = o.parent.getWorldQuaternion(new THREE.Quaternion());
       bones.push(o);
@@ -163,6 +178,16 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
 
   buildSkeletonView();
   buildLegend();
+  restPlacement = model.position.clone();
+  mixer = new THREE.AnimationMixer(model);
+  const clip = gltf.animations.find((a) => a.name === 'breach');
+  if (clip) {
+    breachAction = mixer.clipAction(clip);
+    breachAction.clampWhenFinished = true;
+    $('o-time').max = clip.duration;
+  } else {
+    $('b-breach').disabled = true;
+  }
   const nDef = bones.filter((b) => b.userData.deform).length;
   $('i-stat').textContent = `${bones.length} 根骨骼 · ${nDef} 根参与蒙皮 · 其余（肋骨、胸骨、骨盆残骨）仅作解剖参考`;
 
@@ -287,7 +312,7 @@ function addRot(bone, worldAxis, angle) {
   pose.set(bone, _q.clone().multiply(cur));
 }
 function applyPose() {
-  for (const b of bones) b.quaternion.copy(b.userData.restQuat);
+  for (const b of bones) { b.quaternion.copy(b.userData.restQuat); b.position.copy(b.userData.restPos); }
   for (const [b, q] of pose) b.quaternion.premultiply(q);
   pose.clear();
 }
@@ -349,17 +374,163 @@ $('b-reset').addEventListener('click', () => {
   camera.position.copy(home.pos); controls.target.copy(home.target); controls.update();
 });
 
+// ------------------------------------------------------------ 动作：跃身出海
+// 动画片段 breach 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
+const SKY = new THREE.Color(0x9cc4dc), STUDIO_BG = scene.background.clone();
+const water = new THREE.Mesh(
+  new THREE.PlaneGeometry(600, 600),
+  new THREE.MeshPhysicalMaterial({ color: 0x1f6684, roughness: 0.12, metalness: 0, transparent: true,
+    opacity: 0.72, side: THREE.DoubleSide, depthWrite: false }));
+water.rotation.x = -Math.PI / 2;
+water.renderOrder = 1;
+water.visible = false;
+scene.add(water);
+
+// 浪花：出水、入水时在水面穿越点喷出的水花粒子
+const SPLASH_N = 8000;
+const splashGeo = new THREE.BufferGeometry();
+splashGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(SPLASH_N * 3).fill(-1e6), 3));
+const splash = new THREE.Points(splashGeo, new THREE.PointsMaterial({ color: 0xf4fbff, size: 0.34, transparent: true,
+  opacity: 0.85, depthWrite: false }));
+splash.frustumCulled = false;
+splash.visible = false;
+scene.add(splash);
+const sp = { vel: new Float32Array(SPLASH_N * 3), life: new Float32Array(SPLASH_N), next: 0 };
+const tracked = () => bones.filter((b, i) => b.userData.deform && (b.userData.group === 'skull' ||
+  /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[34]_8_/.test(b.name)));
+let trackList = null;
+const prevY = new Map();
+const _p = new THREE.Vector3();
+function emitSplash(x, z, vy) {
+  const n = Math.min(120, Math.floor(Math.abs(vy) * 10));
+  const pos = splashGeo.attributes.position;
+  for (let k = 0; k < n; k++) {
+    const i = sp.next; sp.next = (sp.next + 1) % SPLASH_N;
+    const a = Math.random() * Math.PI * 2, r = Math.random() * 1.4;
+    pos.setXYZ(i, x + Math.cos(a) * r, 0.05, z + Math.sin(a) * r);
+    const h = 0.8 + Math.random() * 3.5;
+    sp.vel[i * 3] = Math.cos(a) * h; sp.vel[i * 3 + 2] = Math.sin(a) * h;
+    sp.vel[i * 3 + 1] = Math.abs(vy) * (0.6 + Math.random() * 1.0) + 2;
+    sp.life[i] = 2.0 + Math.random() * 1.5;
+  }
+}
+function updateSplash(dt, emit) {
+  const pos = splashGeo.attributes.position;
+  if (emit && dt > 0) {
+    trackList ??= tracked();
+    for (const b of trackList) {
+      b.getWorldPosition(_p);
+      const py = prevY.get(b);
+      if (py !== undefined && (py > 0) !== (_p.y > 0)) emitSplash(_p.x, _p.z, (_p.y - py) / dt);
+      prevY.set(b, _p.y);
+    }
+  } else prevY.clear();
+  for (let i = 0; i < SPLASH_N; i++) {
+    if (sp.life[i] <= 0) continue;
+    sp.life[i] -= dt;
+    sp.vel[i * 3 + 1] -= 9.8 * dt;
+    const y = pos.getY(i) + sp.vel[i * 3 + 1] * dt;
+    if (sp.life[i] <= 0 || y < -0.3) { sp.life[i] = 0; pos.setXYZ(i, 0, -1e6, 0); continue; }
+    pos.setXYZ(i, pos.getX(i) + sp.vel[i * 3] * dt, y, pos.getZ(i) + sp.vel[i * 3 + 2] * dt);
+  }
+  pos.needsUpdate = true;
+}
+
+const breach = { active: false, playing: false, saved: null };
+function setPlaying(on) {
+  breach.playing = on;
+  $('b-breach').textContent = on ? '❚❚ 暂停' : '▶ 播放';
+}
+function enterBreach() {
+  if (breach.active || !breachAction) return;
+  breach.active = true;
+  breach.saved = { skin: $('o-skin').value, bones: $('o-bones').checked, cam: camera.position.clone(), target: controls.target.clone() };
+  $('tests').classList.add('off');
+  $('b-exit').disabled = false;
+  $('o-skin').value = 1; setSkinOpacity(1);
+  $('o-bones').checked = false; boneLines.visible = jointPts.visible = false;
+  model.position.set(0, 0, 0);                    // 动画是绝对坐标：海面 y = 0
+  ground.visible = false;
+  scene.background = SKY;
+  scene.fog = new THREE.Fog(SKY, 60, 260);
+  water.visible = splash.visible = $('o-sea').checked;
+  const sc = sun.shadow.camera;
+  sc.left = sc.bottom = -18; sc.right = sc.top = 18; sc.far = 120; sc.updateProjectionMatrix();
+  sun.position.set(20, 40, 25);
+  controls.target.set(0, -1, 1);
+  camera.position.set(34, 3, 6);
+  controls.update();
+  breachAction.reset().play();
+  applyLoop();
+}
+function exitBreach() {
+  if (!breach.active) return;
+  breach.active = false;
+  setPlaying(false);
+  breachAction.stop();
+  applyPose();                                     // 所有骨骼回到静止姿势（含 root 的位置）
+  model.position.copy(restPlacement);
+  ground.visible = true;
+  water.visible = splash.visible = false;
+  scene.background = STUDIO_BG; scene.fog = null;
+  const sc = sun.shadow.camera;
+  sc.left = sc.bottom = -radius * 1.3; sc.right = sc.top = radius * 1.3; sc.far = radius * 8; sc.updateProjectionMatrix();
+  sun.position.set(radius * 1.2, radius * 2.5, radius * 1.5);
+  $('o-skin').value = breach.saved.skin; setSkinOpacity(+breach.saved.skin);
+  $('o-bones').checked = breach.saved.bones; boneLines.visible = jointPts.visible = breach.saved.bones;
+  camera.position.copy(breach.saved.cam); controls.target.copy(breach.saved.target); controls.update();
+  $('tests').classList.remove('off');
+  $('b-exit').disabled = true;
+  $('o-time').value = 0; $('v-time').textContent = '0.0s';
+}
+function applyLoop() {
+  breachAction.setLoop($('o-loop').checked ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+}
+$('b-breach').addEventListener('click', () => {
+  enterBreach();
+  if (!breach.playing && breachAction.time >= breachAction.getClip().duration - 1e-3) breachAction.time = 0;
+  breachAction.paused = false;
+  breachAction.enabled = true;
+  setPlaying(!breach.playing);
+});
+$('o-time').addEventListener('input', (e) => {
+  enterBreach();
+  setPlaying(false);
+  breachAction.paused = false; breachAction.enabled = true;
+  breachAction.time = +e.target.value;
+  mixer.update(0);
+  $('v-time').textContent = (+e.target.value).toFixed(1) + 's';
+});
+$('o-rate').addEventListener('input', (e) => { $('v-rate').textContent = (+e.target.value).toFixed(2); });
+$('o-loop').addEventListener('change', () => { if (breachAction) applyLoop(); });
+$('o-sea').addEventListener('change', (e) => { if (breach.active) water.visible = splash.visible = e.target.checked; });
+$('b-exit').addEventListener('click', exitBreach);
+
+function updateBreach(dt) {
+  const step = breach.playing ? dt * +$('o-rate').value : 0;
+  if (breach.playing) {
+    mixer.update(step);
+    const dur = breachAction.getClip().duration;
+    if (!$('o-loop').checked && breachAction.time >= dur - 1e-3) setPlaying(false);
+    $('o-time').value = breachAction.time;
+    $('v-time').textContent = breachAction.time.toFixed(1) + 's';
+  }
+  model.updateMatrixWorld(true);
+  updateSplash(step, breach.playing && water.visible);
+}
+
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.1);
-  animatePose(dt);
+  if (breach.active) updateBreach(dt); else animatePose(dt);
   controls.update();
   if (boneLines) { model.updateMatrixWorld(true); if (boneLines.visible) updateSkeletonView(); }
   renderer.render(scene, camera);
 });
 
 // 供以后开发和调试：在控制台用 whale.bones / whale.byName['Ca10'] 访问骨骼
-window.whale = { get bones() { return bones; }, get byName() { return byName; }, THREE };
+window.whale = { get bones() { return bones; }, get byName() { return byName; }, get mixer() { return mixer; },
+  get breachAction() { return breachAction; }, enterBreach, exitBreach, THREE };
 </script>
 </body>
 </html>
