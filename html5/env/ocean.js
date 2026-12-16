@@ -15,7 +15,7 @@
 // 与起伏的水面相交的位置合成，水线随波浪起伏、随相机倾斜，并带一条水膜（暗线 + 亮边）。
 //
 // 资源：Water.js 与 textures/waternormals.jpg 来自 three.js（MIT）；
-// 远处雪山与天空为真实照片 textures/aialik-bay-panorama.jpg（阿拉斯加 Aialik Bay，CC BY-SA 4.0，见 textures/README.md）。
+// 远处雪山与天空为真实照片 textures/aialik-glaciers-panorama.jpg（阿拉斯加 Aialik Bay，美国国家公园管理局，公有领域，见 textures/README.md）。
 // 焦散、光束、浪花为程序生成。
 import * as THREE from 'three';
 import { Water } from 'three/addons/objects/Water.js';
@@ -39,13 +39,13 @@ function inverseACES(color, exposure) {          // 显示颜色（线性）→ 
   return new THREE.Color(Math.max(v.x, 0), Math.max(v.y, 0), Math.max(v.z, 0));
 }
 const PANO = {
-  url: 'textures/aialik-bay-panorama.jpg',
-  width: 4096, height: 1040, horizonRow: 980,   // 照片里海岸线（地平线）所在的行
-  copyFov: 60,                                  // 每份照片覆盖的水平角度：3 份（镜像、正、镜像）拼成半圈雪山
+  url: 'textures/aialik-glaciers-panorama.jpg',
+  width: 3300, height: 760, horizonRow: 700,    // 照片里海岸线（地平线）所在的行
+  copyFov: 51.9,                                // 每份照片覆盖的水平角度（17 mm 镜头、APS-C 画幅裁出的宽度）：镜像、正、镜像……拼成半圈雪山
   mountainArc: 180,                             // 雪山只占这么大的水平角度，另一半是开阔的海平面
   centerAzimuth: 180,                           // 正向那一份朝向 -X（几个预设视角大致都朝这个方向看）
 };
-const HAZE = inverseACES(new THREE.Color(0x60719d), EXPOSURE_ABOVE);   // 远处海面的颜色（取自照片海岸线下方）
+const HAZE = inverseACES(new THREE.Color(0x60719d), EXPOSURE_ABOVE);   // 远处海面的颜色（取自原先背景照片的海岸线下方；换照片后保留，现在的照片海面在晨光阴影里偏暗）
 const WATER_COLOR = new THREE.Color(0x0d3346);   // 海水颜色（从上方看）
 const UW_SHALLOW = new THREE.Color(0x1a6e98);    // 水下近海面的雾色
 const UW_DEEP = new THREE.Color(0x03243a);       // 水下深处的雾色
@@ -234,7 +234,7 @@ export class OceanEnvironment {
           float A = 1.0 - 0.983729 * y, B = 0.0245786 - 0.432951 * y, C = -(0.000090537 + 0.238081 * y);
           return (-B + sqrt(B * B - 4.0 * A * C)) / (2.0 * A);
         }
-        // 照片中间部分按行横向平均的天空颜色（避开胶片边缘的暗角）
+        // 照片中间部分按行横向平均的天空颜色（避开边缘的镜头暗角）
         vec3 rowSky(float v) {
           float y = 1.0 - clamp(v, 0.0, 1.0);
           return (textureLod(tPhoto, vec2(0.3, y), 6.0).rgb + textureLod(tPhoto, vec2(0.4, y), 6.0).rgb +
@@ -264,7 +264,7 @@ export class OceanEnvironment {
           // 贴图默认 flipY：纹理坐标 y = 1 是照片顶边
           vec3 photo = texture2D(tPhoto, vec2(u, 1.0 - clamp(v, 0.0, 1.0))).rgb;
           float x = tan(a) / tan(uHalf);
-          photo *= 1.0 + 0.1 * x * x;                              // 稍微补偿胶片镜头的边缘暗角
+          photo *= 1.0 + 0.1 * x * x;                              // 稍微补偿镜头的边缘暗角
           vec3 bottom = textureLod(tPhoto, vec2(u, 0.004), 4.0).rgb;
           // 照片顶边以上：顶部天空色 → 天顶
           float el = asin(clamp(d.y, -1.0, 1.0));
@@ -278,6 +278,8 @@ export class OceanEnvironment {
           // 山体与天空差别大，保留照片本身。远处淡蓝的山（照片下部）一律保留。
           float diff = length(photo - rowSky(v));
           float keep = max(smoothstep(0.025, 0.08, diff), smoothstep(0.7, 0.8, v));
+          // 照片顶边附近的云逐渐换成平均天空，顶边上下不留一道硬边（雪山最高处在顶边以下约 0.2）
+          keep *= smoothstep(0.0, 0.15, v);
           vec3 col = v < 0.0 ? sky : mix(sky, photo, keep);
           if (v > 1.0) col = mix(bottom, uSea, smoothstep(1.0, 1.8, v));
           vec3 open = el >= 0.0 ? openSky : mix(haze, uSea, smoothstep(0.0, 0.02, -el));
