@@ -9,6 +9,8 @@
 //   每帧：ocean.track(points, dt)（可选，传入身体上的跟踪点，用于出入水浪花和身上流水）
 //         ocean.update(dt)
 //         ocean.render()            // 代替 renderer.render(scene, camera)
+//   水下灯光：ocean.setUnderwaterLight(w)（0 = 自然的水下光照，1 = 与 sardine-school.html 相同的明亮水下：
+//             水色 0x0b4a6e、雾 0.03、曝光 1.0、阳光 2.2、半球光 0.6、环境光 1.0，鲸鱼和鱼身上不再按深度变暗），可取中间值做渐变
 //   水下补光：ocean.setUnderwaterBoost(k)（0 = 正常，1 = 最亮：阳光、环境光、曝光一起加强），只影响水下
 //   一天中的时刻：ocean.setTimeOfDay(hour)（0–24，当地太阳时），太阳、月亮、天空、海面、水下随之变化，见 env/daylight.js
 //
@@ -24,6 +26,9 @@ import { DEFAULT_HOUR, lightState } from './daylight.js';
 
 const EXPOSURE_ABOVE = 0.46, EXPOSURE_BELOW = 0.52;
 const ENV_ABOVE = 4.0;          // 水上环境光强度（照片背景比原来的程序天空暗，需要放大）
+// 水下灯光（setUnderwaterLight）的目标值：与 sardine-school.html 相同
+const LIGHT = { water: new THREE.Color(0x0b4a6e), fog: 0.03, exposure: 1.0, env: 1.0, sun: 2.2, sunColor: new THREE.Color(0xd8f4ff), hemi: 0.6,
+  envMatch: 0.9 };   // 渐变到一半换贴图时水下环境贴图的强度（实测此时鲸鱼亮度与照片环境贴图相接，见 _setMedium）
 
 // ---- 照片背景：照片是显示颜色，要先反算 ACES 色调映射，画出来才和照片一致，
 //      同时海面倒影、环境光照里拿到的也是同一套“场景亮度”。
@@ -135,6 +140,9 @@ export class OceanEnvironment {
     this.lightRel = new THREE.Color(1, 1, 1); // 不受光照计算的东西（浪花、泡沫等）相对白天的亮度
     this.uwShallow = UW_SHALLOW.clone();
     this.uwDeep = UW_DEEP.clone();
+    this.uwDeepView = UW_DEEP.clone();       // 水下背景、海面底面用的深处颜色（= uwDeep，水下灯光打开时渐变到灯光水色）
+    this.uwLight = 0;
+    this.lightTarget = LIGHT;                // 水下灯光的目标值（调试用）
 
     this.root = new THREE.Group();
     this.root.name = 'ocean-environment';
@@ -152,6 +160,7 @@ export class OceanEnvironment {
       uWaterColor: { value: UW_SHALLOW.clone() },
       uCaustic: { value: 1.0 },
       uLight: { value: this.lightRel },
+      uAbsorb: { value: 1.0 },          // 材质按深度变暗的程度（水下灯光打开时为 0）
     };
 
     // 跃身激起的浪（所有海面相关材质共用）
@@ -393,7 +402,7 @@ export class OceanEnvironment {
         ...this.waveUniforms,
         uTime: U.uTime, normalSampler: { value: this.normals },
         uFogColor: { value: this.uwFog.color }, uFogDensity: { value: this.uwFog.density },
-        uDeep: { value: this.uwDeep }, uSun: { value: this.sunDir },
+        uDeep: { value: this.uwDeepView }, uSun: { value: this.sunDir },
         uSkyCol: { value: new THREE.Color(1, 1, 1) }, uSunCol: { value: new THREE.Color(1.0, 0.96, 0.88) },
       },
       vertexShader: /* glsl */`
@@ -452,7 +461,7 @@ export class OceanEnvironment {
 
     // 水下背景：上亮下暗的渐变球，跟随相机
     const bg = new THREE.Mesh(new THREE.SphereGeometry(500, 32, 16), new THREE.ShaderMaterial({
-      uniforms: { uFogColor: { value: this.uwFog.color }, uDeep: { value: this.uwDeep } },
+      uniforms: { uFogColor: { value: this.uwFog.color }, uDeep: { value: this.uwDeepView } },
       vertexShader: /* glsl */`varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
       fragmentShader: /* glsl */`
         uniform vec3 uFogColor; uniform vec3 uDeep; varying vec3 vDir;
@@ -539,7 +548,7 @@ export class OceanEnvironment {
     const old = this.envMap;
     this.envMap = this.pmrem.fromScene(this.envScene, 0.02, 0.1, 10000).texture;
     this.backdropUniforms.uDiscs.value = 1;
-    if (this.enabled) this.scene.environment = this.envMap;
+    if (this.enabled && !(this.uwLight >= 0.5 && this.camera.position.y < 0)) this.scene.environment = this.envMap;   // 水下灯光时用水下贴图
     old?.dispose();
     this.envKey = this._envKey();
     this.envAt = performance.now();
@@ -568,7 +577,7 @@ export class OceanEnvironment {
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', `#include <common>
           varying vec3 vOceanWorld;
-          uniform float uTime; uniform float uOceanOn; uniform vec3 uWaterColor; uniform float uCaustic;
+          uniform float uTime; uniform float uOceanOn; uniform vec3 uWaterColor; uniform float uCaustic; uniform float uAbsorb;
           vec2 oceanHash(vec2 p) { p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))); return fract(sin(p) * 43758.5453); }
           float oceanCell(vec2 p, float t) {               // Voronoi F2-F1：越接近 0 越靠近网格边缘
             vec2 g = floor(p), f = fract(p); float d1 = 8.0, d2 = 8.0;
@@ -592,7 +601,7 @@ export class OceanEnvironment {
             vec3 nW = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
             float c = oceanCaustic(vOceanWorld.xz * 0.45, uTime);
             gl_FragColor.rgb += vec3(0.6, 0.85, 1.0) * c * uCaustic * max(nW.y, 0.0) * exp(-d * 0.1) * 0.35;
-            gl_FragColor.rgb = mix(gl_FragColor.rgb, uWaterColor * 0.4, 1.0 - exp(-d * 0.12));
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, uWaterColor * 0.4, (1.0 - exp(-d * 0.12)) * uAbsorb);
           }
           #include <tonemapping_fragment>`);
     };
@@ -716,6 +725,36 @@ export class OceanEnvironment {
     }
   }
 
+  // sardine-school.html 的水下环境贴图：上亮下暗的渐变，正上方有太阳光斑（金属银光的反射来源）
+  _waterEnv() {
+    if (this.waterEnv) return this.waterEnv;
+    const s = new THREE.Scene();
+    const mat = new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite: false,
+      vertexShader: 'varying vec3 vd; void main(){ vd = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
+      fragmentShader: `varying vec3 vd; void main(){
+        float h = vd.y;
+        vec3 deep = vec3(0.01, 0.06, 0.10), mid = vec3(0.05, 0.28, 0.42), top = vec3(0.75, 0.95, 1.0);
+        vec3 c = h < 0.0 ? mix(mid, deep, -h) : mix(mid, top, pow(h, 2.5));
+        c += vec3(2.5, 2.6, 2.4) * pow(max(h, 0.0), 40.0);
+        gl_FragColor = vec4(c, 1.0); }`,
+    });
+    s.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), mat));
+    this.pmrem ??= new THREE.PMREMGenerator(this.renderer);
+    this.waterEnv = this.pmrem.fromScene(s, 0.02).texture;
+    mat.dispose();
+    return this.waterEnv;
+  }
+
+  // 水下灯光 w（0–1）：在自然光照和 sardine-school.html 的明亮水下之间渐变（灯光打开时补光不起作用）
+  setUnderwaterLight(w) {
+    w = THREE.MathUtils.clamp(w, 0, 1);
+    if (Math.abs(w - this.uwLight) < 1e-4) return;
+    this.uwLight = w;
+    this.uniforms.uAbsorb.value = 1 - w;
+    if (this.enabled) { this._medium = null; this._setMedium(this.camera.position.y < 0); }
+  }
+
   // 水下补光 k（0–1）：阳光 ×2.2、环境光 ×2.5、曝光 ×1.35
   setUnderwaterBoost(k) {
     k = THREE.MathUtils.clamp(k, 0, 1);
@@ -735,14 +774,26 @@ export class OceanEnvironment {
     this.scene.fog = under ? this.fogBelow : this.fogAbove;
     this.scene.background = under ? this.uwFog.color : this.haze;
     // 天黑后曝光放大（相机/人眼的适应），见 daylight.js
-    const b = this.uwBoost ?? 0, expK = 1 + 0.35 * b;
-    this.renderer.toneMappingExposure = (under ? EXPOSURE_BELOW * expK : EXPOSURE_ABOVE) * st.adapt;
-    if (this.compositeMat) this.compositeMat.uniforms.uBelowGain.value = EXPOSURE_BELOW * expK / EXPOSURE_ABOVE;
+    const b = this.uwBoost ?? 0, expK = 1 + 0.35 * b, w = this.uwLight, lerp = THREE.MathUtils.lerp;
+    // 水下灯光 w：各值从自然光照（含补光）渐变到 sardine-school.html 的设置
+    const expBelow = lerp(EXPOSURE_BELOW * expK * st.adapt, LIGHT.exposure, w);
+    this.renderer.toneMappingExposure = under ? expBelow : EXPOSURE_ABOVE * st.adapt;
+    if (this.compositeMat) this.compositeMat.uniforms.uBelowGain.value = expBelow / (EXPOSURE_ABOVE * st.adapt);
+    this.fogBelow.density = lerp(this.uwFog.density, LIGHT.fog, w);
     // 水下：环境光变弱变蓝，阳光被水吸收（补光时加强）
-    this.scene.environmentIntensity = under ? 0.45 * (1 + 1.5 * b) : ENV_ABOVE;
-    this.sun.intensity = (under ? 1.8 * (1 + 1.2 * b) : 4.0) * st.keyI;
+    // 灯光过半时换成与 sardine-school.html 相同的水下环境贴图（上亮下暗的水体）；换的那一刻两张贴图的亮度相接（envMatch）
+    const useWater = under && w >= 0.5 && this.renderer;
+    if (this.envMap || useWater) this.scene.environment = useWater ? this._waterEnv() : this.envMap;
+    this.scene.environmentIntensity = !under ? ENV_ABOVE
+      : useWater ? lerp(LIGHT.envMatch, LIGHT.env, (w - 0.5) / 0.5)
+      : lerp(0.45 * (1 + 1.5 * b), LIGHT.env, w);
+    this.sun.intensity = under ? lerp(1.8 * (1 + 1.2 * b) * st.keyI, LIGHT.sun, w) : 4.0 * st.keyI;
     this.sun.color.copy(st.keyColor);
-    if (under) this.sun.color.multiply(UW_SUN).multiply(this._invDay ??= new THREE.Color(1 / DAY_SUN.r, 1 / DAY_SUN.g, 1 / DAY_SUN.b));
+    if (under) this.sun.color.multiply(UW_SUN).multiply(this._invDay ??= new THREE.Color(1 / DAY_SUN.r, 1 / DAY_SUN.g, 1 / DAY_SUN.b)).lerp(LIGHT.sunColor, w);
+    if (this.hemi && this.saved) {
+      const h = this.saved.hemiI * (st.skyK + st.fill);
+      this.hemi.intensity = under ? lerp(h, LIGHT.hemi, w) : h;
+    }
   }
 
   // 防水罩（镜头前 PORT_DIST 处的画面矩形）是否跨过水面：是则用半水半空合成
@@ -772,7 +823,8 @@ export class OceanEnvironment {
     if (under || this.split) {
       // 越深越暗
       const k = THREE.MathUtils.clamp(-cam.y / 45, 0, 1);
-      this.uwFog.color.copy(this.uwShallow).lerp(this.uwDeep, k);
+      this.uwFog.color.copy(this.uwShallow).lerp(this.uwDeep, k).lerp(LIGHT.water, this.uwLight);
+      this.uwDeepView.copy(this.uwDeep).lerp(LIGHT.water, this.uwLight);
       this.uwBackground.position.copy(cam);
       for (const m of this.shafts) {
         const o = m.userData.off;

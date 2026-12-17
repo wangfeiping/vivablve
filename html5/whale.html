@@ -55,6 +55,9 @@
   <button style="grid-area: 1 / 2" data-dir="up" title="镜头上移" aria-label="镜头上移">▲</button>
   <button style="grid-area: 2 / 1" data-dir="left" title="镜头左移" aria-label="镜头左移">◀</button>
   <button style="grid-area: 2 / 3" data-dir="right" title="镜头右移" aria-label="镜头右移">▶</button>
+  <button style="grid-area: 3 / 1" id="lamp" title="水下灯光（与沙丁鱼鱼群页面一样明亮，再按一次恢复）" aria-label="水下灯光" aria-pressed="false">
+    <svg viewBox="0 0 32 20" aria-hidden="true"><path fill="currentColor" d="M16 1.5a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6v.6h5.6v-.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 16 1.5ZM13.2 15.6h5.6v1.3h-5.6Zm1 2.1h3.6v.8h-3.6ZM6 8.5h3.2v1.2H6Zm16.8 0H26v1.2h-3.2ZM8.4 2.6l2.3 2.2-.9.9-2.3-2.2Zm15.2 0 .9.9-2.3 2.2-.9-.9Z"/></svg>
+  </button>
   <button style="grid-area: 3 / 2" data-dir="down" title="镜头下移" aria-label="镜头下移">▼</button>
   <button style="grid-area: 2 / 2" id="aim" title="镜头对准鲸鱼" aria-label="镜头对准鲸鱼">
     <svg viewBox="0 0 32 20" aria-hidden="true"><path fill="currentColor" d="M2 11C2 7 7 5 13 5.5C19 6 23 8 26 9.5L29 6.5C29.6 6 30.4 6.4 30 7.2L28.4 10L30.6 12.6C31 13.3 30.2 13.8 29.6 13.3L26.6 11.2C23 13 18 14.6 12 14.4L10 17.6C9.6 18.2 8.8 18 8.9 17.3L9.6 14.2C5 13.8 2 13 2 11Z"/></svg>
@@ -80,6 +83,7 @@
 // 沙丁鱼按钮（左上）：5000 条沙丁鱼从镜头后游到镜头前，鲸鱼离开航线来捕食，每冲一次吃掉 2000 条，
 // 吃完后追上航线、平滑回到时间轴的动作（见“捕食沙丁鱼”一节）。鱼群到位后镜头自动跟踪鱼群（再按按钮停止），
 // 鱼群在时水下逐渐变亮，鱼群变小时逐渐恢复。
+// 灯光按钮（左下）：水下亮度与 sardine-school.html 相同，再按一次恢复。
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -410,6 +414,8 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
     sk.userData.aimLocal = sk.worldToLocal(S.clone().lerp(T, 0.5));     // 鲸鱼按钮的注视点：头部中心（头骨中段）
   }
   calibrate(gltf.animations.find((a) => a.name === 'breach'));
+  model.updateMatrixWorld(true);          // calibrate 把骨骼放回了静止姿势，但世界矩阵还停在采样的最后一帧，下面要按静止姿势取点
+  buildColliders();
   {
     const sk = byName.skull, mL = byName.mandible_L, mR = byName.mandible_R;
     const tailOf = (b) => new THREE.Vector3(...b.userData.tail).applyMatrix4(model.matrixWorld);
@@ -616,9 +622,11 @@ const frame = { head: new THREE.Vector3(), dir: new THREE.Vector3(), dist: 0 };
 //   与正侧面相差 OBLIQUE（屏幕越窄越大，竖屏手机约 35°，横屏为 0），身体在画面里变短，镜头可以更近。
 //   只在相机落在正侧面附近这个范围里时才转，转到范围边上；仰俯角不变。
 //   用户拖动镜头时不转（否则正前方和正后方被这个范围隔开，从尾部一侧转不到头部），松手后再转到近的一边
-function frameWhale() {
+//   body = true：注视点改为身体中心（重心、转动中心，摆尾时几乎不动），跟踪时用
+function frameWhale(body = false) {
   const sk = byName.skull;
-  frame.head.copy(sk.userData.aimLocal).applyMatrix4(sk.matrixWorld);
+  if (body) frame.head.set(st.x, st.y, st.z);
+  else frame.head.copy(sk.userData.aimLocal).applyMatrix4(sk.matrixWorld);
   _aimF.copy(frame.head).sub(camera.position);
   if (_aimF.lengthSq() < 1e-6) camera.getWorldDirection(_aimF);
   const oblique = 35 * deg * THREE.MathUtils.clamp((1 - camera.aspect) / 0.5, 0, 1);
@@ -690,14 +698,14 @@ $('aim').addEventListener('click', () => {
   if (!model || !byName.skull) return;
   setFollow(false);
   const under = camera.position.y < 0;
+  if (track.on) { fitTrack(under); return; }
   for (let i = 0; i < 2; i++) { const f = frameWhale(); placeCamera(f.head, f.dir, f.dist, under); }   // 第二次按调整后的方向重新取景
-  if (track.on) track.dist = frame.dist;
   controls.update();
 });
 
-// 摄像机按钮：自动跟踪（再按一次关闭）。每帧把注视点放在头部中心，保持观看方向，距离按全身取景：
-// 需要拉远时立即拉远（全身始终在画面内），可以推近时慢慢推近（摆尾引起的距离变化不会让画面来回伸缩）。
-// 跟踪时鼠标仍可绕鲸鱼旋转（改变观看方向），滚轮缩放由跟踪决定；按方向键会关闭跟踪
+// 摄像机按钮：自动跟踪（再按一次关闭）。每帧把注视点放在身体中心（重心，摆尾时几乎不动），保持观看方向；
+// 开始跟踪时按全身取景求出距离，此后一直保持与身体中心的这个距离——尾鳍上下摆动不再让镜头推近拉远。
+// 跟踪时鼠标仍可绕鲸鱼旋转（改变观看方向），滚轮可以改变保持的距离；按方向键会关闭跟踪
 // 跃身时（跟踪中）：镜头在 SPLIT_TIME 秒内平滑转到海面高度，半水半空地看完整个跃身；
 // 鲸鱼落回水里、全身（所有跟踪点）都在水面 SPLIT_DEPTH 米以下后，再平滑转回水下跟踪
 const SPLIT_START = -0.5, SPLIT_TIME = 2, SPLIT_DEPTH = 0.3;
@@ -715,17 +723,25 @@ function setTrack(on) {
   if (on && (!model || !byName.skull)) return;
   if (on) setFollow(false);
   track.on = on;
-  track.splitOn = false; track.k = 0; track.lastC = undefined;
-  controls.enableZoom = !on;
+  track.splitOn = false; track.k = 0; track.lastC = undefined; track.placed = false; track.finalDist = 0;
   $('track').classList.toggle('on', on);
   $('track').setAttribute('aria-pressed', String(on));
   if (on) {
     // 不在跃身时间：镜头直接进入水下跟踪；跃身时间：由 updateTrack 转到半水半空
-    const under = !isBreachTime(st.c) || camera.position.y < 0;
-    for (let i = 0; i < 2; i++) { const f = frameWhale(); placeCamera(f.head, f.dir, f.dist, under); }
-    track.dist = frame.dist;
-    controls.update();
+    fitTrack(!isBreachTime(st.c) || camera.position.y < 0);
   }
+}
+// 用户缩放：相机到注视点的距离从 before 变成 after
+function zoomTrack(before, after) {
+  if (Math.abs(after - before) > 1e-3) track.dist = THREE.MathUtils.clamp(track.dist * after / before, controls.minDistance, controls.maxDistance);
+}
+// 跟踪取景：注视点放在身体中心，按当前观看方向求刚好看到全身的距离，此后跟踪一直保持这个距离
+// （不再随摆尾时尾鳍的位置推近拉远）。开始跟踪、跟踪中按鲸鱼按钮时重新取景
+function fitTrack(under) {
+  for (let i = 0; i < 2; i++) { const f = frameWhale(true); placeCamera(f.head, f.dir, f.dist, under); }   // 第二次按调整后的方向重新取景
+  track.dist = frame.dist;
+  controls.update();
+  track.finalDist = camera.position.distanceTo(controls.target);   // 免得重新取景被当成滚轮缩放
 }
 $('track').addEventListener('click', () => setTrack(!track.on));
 function updateTrack(dt) {
@@ -745,8 +761,11 @@ function updateTrack(dt) {
   }
   track.k = THREE.MathUtils.clamp(track.k + (track.splitOn ? dc : -dc) / SPLIT_TIME, 0, 1);
   const w = smooth(track.k, 0, 1);
-  const f = frameWhale();
-  track.dist = ease(track.dist, f.dist);
+  // 水下跟踪：注视点 = 身体中心，距离保持开始跟踪时取景的距离；用户用滚轮缩放过就按同样的比例改变保持的距离。
+  // 滚轮在两帧之间（事件里）移动相机：与上一帧最后（防穿模推开之后）的距离比较；推开本身不算缩放，否则距离会越推越远。
+  // controls.update 里（阻尼）发生的缩放在主循环里处理（zoomTrack）
+  if (track.k === 0 && track.placed && track.finalDist > 0) zoomTrack(track.finalDist, camera.position.distanceTo(controls.target));
+  const f = frameWhale(true);
   if (track.k > 0) {
     const sp = frameSplit();
     track.distS = ease(track.distS, sp.dist);
@@ -759,6 +778,7 @@ function updateTrack(dt) {
     camera.position.lerpVectors(_pU, _pS, w);
     controls.target.lerpVectors(_tU, split.center, w);
   }
+  track.placed = true;
 }
 
 function updateControls() {
@@ -821,21 +841,73 @@ function patchFish(mat) {                 // 鱼的游动着色器 + 海洋的�
   mat.customProgramCacheKey = () => 'sardine-swim-ocean';
 }
 
-// 跟踪鱼群：按下沙丁鱼按钮时关闭鲸鱼跟踪；鱼群完全游到镜头前方后，镜头自动跟着鱼群平移（保持观看方向和距离，
-// 鼠标仍可绕鱼群旋转）。鱼群还在时再按沙丁鱼按钮关闭 / 打开跟踪；按方向键、鲸鱼按钮、摄像机按钮也会关闭。鱼吃完后自动结束
-const follow = { want: false, on: false };   // want：按钮按下（鱼群到了就跟踪）；on：正在跟踪
+// 跟踪鱼群：按下沙丁鱼按钮时关闭鲸鱼跟踪；鱼群完全游到镜头前方后，镜头自动跟着鱼群：鱼群保持在画面中心，
+// 保持观看方向，相机前后移动使鱼群宽度约为画面宽度的一半（滚轮缩放此时不起作用，鼠标仍可绕鱼群旋转）。鱼群还在时再按沙丁鱼按钮关闭 / 打开跟踪；按方向键、鲸鱼按钮、摄像机按钮也会关闭。鱼吃完后自动结束
+const follow = { want: false, on: false, dist: 0, adj: new THREE.Vector3(), measured: 0, locked: false, stable: 0, fitT: 0 };   // want：按钮按下（鱼群到了就跟踪）；on：正在跟踪
+// 与摄像机按钮（跟踪鲸鱼）互斥：打开一个就关闭另一个（setTrack(true) 里也会关闭鱼群跟踪）
 function setFollow(want) {
+  if (want && track.on) setTrack(false);
   follow.want = want;
   if (!want) follow.on = false;
+  controls.enableZoom = !follow.on;   // 跟踪鱼群时距离由跟踪决定（跟踪鲸鱼时滚轮可以改变保持的距离）
   showHunt();
+}
+// 鱼群在画面里的大小：把每条鱼投影到画面上（与相机实际看到的一样，近处的鱼显得大），取 3%–97% 的范围（不算离群的几条），
+// 得到鱼群占画面宽度的比例和范围中心相对画面中心的偏移，据此调整距离和注视点（反馈，近似时几次就收敛）。
+// 鱼多时排序要一点时间，每 0.2 秒量一次。
+// 鱼群相对固定后（宽度在一半附近连续 1.5 秒，或开始跟踪 15 秒后）锁定：距离和居中改正都不再变，
+// 镜头与鱼群中心保持这个距离，不再随鱼群散开、收拢、变小而推近拉远。重新开始跟踪时重新取景
+const FOLLOW_WIDTH = 0.5;                          // 鱼群宽度占画面宽度的比例
+const _fR = new THREE.Vector3(), _fU = new THREE.Vector3(), _fF = new THREE.Vector3(), _fC = new THREE.Vector3();
+let _projR = new Float32Array(0), _projU = new Float32Array(0);
+function measureSchool(dist, tanH, tanV) {
+  const n = school.count, P = school.pos, cp = camera.position;
+  if (_projR.length < n) { _projR = new Float32Array(n); _projU = new Float32Array(n); }
+  let m = 0;
+  for (let i = 0; i < n; i++) {
+    const x = P[i * 3] - cp.x, y = P[i * 3 + 1] - cp.y, z = P[i * 3 + 2] - cp.z;
+    const zf = x * _fF.x + y * _fF.y + z * _fF.z;
+    if (zf < 0.3) continue;                        // 镜头后面的鱼不算
+    _projR[m] = (x * _fR.x + y * _fR.y + z * _fR.z) / (zf * tanH);
+    _projU[m++] = (x * _fU.x + y * _fU.y + z * _fU.z) / (zf * tanV);
+  }
+  follow.measured = 0;
+  if (m < 10) return;
+  const R = _projR.subarray(0, m), U = _projU.subarray(0, m);
+  R.sort(); U.sort();
+  const lo = Math.floor(m * 0.03), hi = Math.max(lo, Math.ceil(m * 0.97) - 1);
+  const frac = (R[hi] - R[lo]) / 2;                // 占画面宽度的比例（画面横向是 -1…1）
+  const cx = (R[hi] + R[lo]) / 2, cy = (U[hi] + U[lo]) / 2;
+  // 距离：鱼群在画面上的大小约与距离成反比
+  follow.dist = THREE.MathUtils.clamp(dist * frac / FOLLOW_WIDTH, controls.minDistance, 60);
+  // 中心：把画面上的偏移换算成鱼群所在深度处的横向距离，每次改正一半
+  follow.adj.addScaledVector(_fR, 0.5 * cx * dist * tanH).addScaledVector(_fU, 0.5 * cy * dist * tanV);
+  if (follow.adj.length() > 4) follow.adj.setLength(4);
+  follow.stable = Math.abs(frac - FOLLOW_WIDTH) < 0.04 && Math.abs(cx) < 0.03 && Math.abs(cy) < 0.03 ? follow.stable + 0.2 : 0;
+  if (follow.stable >= 1.5 || follow.fitT > 15) { follow.locked = true; follow.dist = dist; }
 }
 function updateFollow(dt) {
   if (!school || school.count === 0 || hunt.mode === 'off') { if (follow.want) setFollow(false); return; }
-  if (follow.want && !follow.on && !school.travel) follow.on = true;     // 鱼群到位
+  if (follow.want && !follow.on && !school.travel) {             // 鱼群到位
+    follow.on = true; follow.measured = Infinity; follow.adj.set(0, 0, 0); follow.dist = 0;
+    follow.locked = false; follow.stable = 0; follow.fitT = 0;
+    setFollow(true);
+  }
   if (!follow.on) return;
-  // 注视点平滑移到鱼群重心，相机一起平移（与 sardine-school.html 的“跟随鱼群”相同）
-  const d = _fol.copy(school.centroid).sub(controls.target).multiplyScalar(Math.min(1, dt * 1.5));
-  controls.target.add(d); camera.position.add(d);
+  // 画面的右、上、前方向
+  camera.updateMatrixWorld();
+  _fR.setFromMatrixColumn(camera.matrixWorld, 0); _fU.setFromMatrixColumn(camera.matrixWorld, 1);
+  _fF.subVectors(controls.target, camera.position);
+  let dist = _fF.length();
+  if (dist < 1e-6) { camera.getWorldDirection(_fF); dist = 1; } else _fF.divideScalar(dist);
+  const tanV = Math.tan(camera.fov * deg / 2), tanH = tanV * camera.aspect;
+  follow.measured += dt;
+  if (!follow.locked) { follow.fitT += dt; if (follow.measured >= 0.2) measureSchool(dist, tanH, tanV); }
+  // 注视点平滑移到鱼群（重心加上居中的改正），相机保持观看方向、平滑推近 / 拉远
+  _fC.copy(school.centroid).add(follow.adj);
+  controls.target.add(_fol.copy(_fC).sub(controls.target).multiplyScalar(Math.min(1, dt * 1.5)));
+  if (follow.dist > 0) dist += (follow.dist - dist) * Math.min(1, dt * 0.8);
+  camera.position.copy(controls.target).addScaledVector(_fF, -dist);
   if (camera.position.y > -0.6) { const dy = -0.6 - camera.position.y; camera.position.y += dy; controls.target.y += dy; }   // 留在水下
 }
 const _fol = new THREE.Vector3();
@@ -1136,6 +1208,139 @@ function updateHunt(dt, c) {
   } else if (hunt.mode !== 'arrive') hunt.k = Math.min(1, hunt.k + dt / HUNT.fadeIn);
 }
 
+// ------------------------------------------------------------ 水下灯光
+// 灯光按钮：水下的水色、雾、曝光、阳光、环境光与 sardine-school.html 相同（明亮的蓝色海水），
+// 鲸鱼和鱼身上不再按深度变暗；约 1.5 秒渐变过去，再按一次渐变回自然光照。只影响水下画面
+const lamp = { on: false, w: 0 };
+$('lamp').addEventListener('click', () => {
+  lamp.on = !lamp.on;
+  $('lamp').classList.toggle('on', lamp.on);
+  $('lamp').setAttribute('aria-pressed', String(lamp.on));
+});
+function updateLamp(dt) {
+  const want = lamp.on ? 1 : 0;
+  if (lamp.w === want) return;
+  lamp.w = THREE.MathUtils.clamp(lamp.w + Math.sign(want - lamp.w) * dt / 1.5, 0, 1);
+  ocean.setUnderwaterLight?.(smooth(lamp.w, 0, 1));      // 旧版 env/ocean.js 被缓存时没有这个方法：跳过
+}
+
+// ------------------------------------------------------------ 防穿模：镜头不进入鲸鱼体内
+// 身体、胸鳍、尾鳍、下颌近似成一串胶囊体（两端半径不同），点挂在骨骼上随动作移动（做法与 school/whale-predator.js 相同）：
+//   身体：头骨两点 + 每节椎骨，半径取静止姿势下该处身体上下厚度的一半（头部取宽、高中较大的一半）
+//   胸鳍：鳍根 – 中段 – 鳍尖；下颌（张嘴时）：关节 – 下颌尖；尾鳍：网格里找到的左右鳍尖 – 中点 – 鳍尖
+// 每帧最后检查相机：在胶囊里或离表面不到 CAM_MARGIN 米，就沿表面法线推到 CAM_MARGIN 处，再对准注视点。
+// 任何镜头模式（自由、跟踪鲸鱼、跟踪鱼群、方向键）都检查；跟踪时保持的距离不变，只是这一帧的位置被推开
+const CAM_MARGIN = 0.6;                   // 相机离体表的最小距离（相机近裁剪面 0.3 米）
+let colPts = [], colCaps = [];
+function buildColliders() {
+  let mesh = null;
+  model.traverse((o) => { if (o.isSkinnedMesh && (!mesh || o.geometry.attributes.position.count > mesh.geometry.attributes.position.count)) mesh = o; });
+  if (!mesh) return;
+  const pos = mesh.geometry.attributes.position, mw = mesh.matrixWorld, v = new THREE.Vector3(), verts = [], vIdx = [];
+  for (let i = 0; i < pos.count; i += 3) { verts.push(v.fromBufferAttribute(pos, i).applyMatrix4(mw).clone()); vIdx.push(i); }
+  // 顶点受影响最大的骨骼
+  const si = mesh.geometry.attributes.skinIndex, sw = mesh.geometry.attributes.skinWeight;
+  const mainBone = (i) => { let bi = 0, bw = -1; for (let k = 0; k < 4; k++) if (sw.getComponent(i, k) > bw) { bw = sw.getComponent(i, k); bi = si.getComponent(i, k); } return mesh.skeleton.bones[bi]; };
+  const box = new THREE.Box3().setFromPoints(verts);
+  const tailOf = (b) => new THREE.Vector3(...b.userData.tail).applyMatrix4(model.matrixWorld);
+  const add = (bone, p, radius) => { colPts.push({ bone, local: bone.worldToLocal(p.clone()), radius, pos: new THREE.Vector3(), restZ: p.z }); return colPts.length - 1; };
+  // 身体（头 → 尾）
+  const body = [];
+  const sk = byName.skull;
+  const thick = (p, head) => {
+    let lo = Infinity, hi = -Infinity, wx = 0;
+    for (const q of verts) {
+      if (Math.abs(q.z - p.z) > 0.3) continue;
+      if (Math.abs(q.x - p.x) < 1.2) { lo = Math.min(lo, q.y); hi = Math.max(hi, q.y); }
+      wx = Math.max(wx, Math.abs(q.x - p.x));
+    }
+    if (!isFinite(lo)) return 0.3;
+    // 身体中心线不一定在 p 上：半径取 p 到上下表面中较远的一边，保证整个截面都在里面
+    let r = Math.max(hi - p.y, p.y - lo, 0.3);
+    if (head) r = Math.max(r, wx);
+    return r;
+  };
+  if (sk) {
+    const S = sk.getWorldPosition(new THREE.Vector3()), T = tailOf(sk);
+    for (const f of [0.9, 0.55, 0.2]) { const p = S.clone().lerp(T, f); body.push(add(sk, p, Math.min(thick(p, true), 1.8))); }
+  }
+  for (const b of spine) { const p = b.getWorldPosition(new THREE.Vector3()); body.push(add(b, p, thick(p, false))); }
+  // 吻端在最前面：按 z 从大到小排（头在 +Z），保证胶囊依次相连
+  body.sort((a, b) => colPts[b].restZ - colPts[a].restZ);
+  for (let k = 0; k + 1 < body.length; k++) colCaps.push([body[k], body[k + 1]]);
+  // 胸鳍、下颌
+  for (const side of ['L', 'R']) {
+    let prev = -1;
+    for (const [base, radius] of [['humerus', 0.5], ['digit3_3', 0.4], ['digit3_8', 0.3]]) {
+      const b = byName[`${base}_${side}`];
+      if (!b) continue;
+      const k = add(b, tailOf(b), radius);
+      if (prev >= 0) colCaps.push([prev, k]);
+      prev = k;
+    }
+    const m = byName[`mandible_${side}`];
+    if (m) {
+      const h = m.getWorldPosition(new THREE.Vector3()), t = tailOf(m);
+      const a = add(m, h.clone().lerp(t, 0.35), 0.5), c = add(m, t, 0.35);
+      colCaps.push([a, c]);
+    }
+  }
+  // 尾鳍：尾部 3 米内左右 |x| 最大的顶点是两个鳍尖，挂在离尾鳍中点最近的尾椎上
+  let tipL = null, tipR = null;
+  for (const q of verts) {
+    if (q.z > box.min.z + 3) continue;
+    if (!tipL || q.x > tipL.x) tipL = q;
+    if (!tipR || q.x < tipR.x) tipR = q;
+  }
+  if (tipL && tipR && tipL.x - tipR.x > 1.5) {
+    const mid = tipL.clone().add(tipR).multiplyScalar(0.5);
+    let best = null, bd = Infinity;
+    for (const b of spine) { const d = b.getWorldPosition(new THREE.Vector3()).distanceTo(mid); if (d < bd) { bd = d; best = b; } }
+    const a = add(best, tipL, 0.25), m = add(best, mid, 0.35), c = add(best, tipR, 0.25);
+    colCaps.push([a, m], [m, c]);
+  }
+  // 胸鳍、尾鳍又宽又薄，上面几条线盖不住鳍的后缘和尾鳍外侧：把它们的顶点按 0.4 米的格子取样，每个取样点放一个
+  // 半径 0.3 米的球（两端相同的胶囊），挂在该顶点受影响最大的骨骼上（随鳍、尾鳍一起动）
+  const cells = new Set();
+  for (let k = 0; k < verts.length; k++) {
+    const q = verts[k], b = mainBone(vIdx[k]);
+    const fin = /^(humerus|radius|ulna|carpus|digit)/.test(b.name);
+    const fluke = q.z < box.min.z + 2.6 && Math.abs(q.x) > 0.4;
+    if (!fin && !fluke) continue;
+    const key = `${Math.floor(q.x / 0.4)},${Math.floor(q.y / 0.4)},${Math.floor(q.z / 0.4)}`;
+    if (cells.has(key)) continue;
+    cells.add(key);
+    const i = add(b, q, 0.3);
+    colCaps.push([i, i]);
+  }
+}
+const _ab = new THREE.Vector3(), _ap = new THREE.Vector3(), _cp = new THREE.Vector3(), _cd = new THREE.Vector3();
+// 把点 p 推到鲸鱼体外（离表面 margin 米）；推过返回 true
+function pushOutOfWhale(p, margin) {
+  if (!colCaps.length) return false;
+  for (const c of colPts) c.pos.copy(c.local).applyMatrix4(c.bone.matrixWorld);
+  let moved = false;
+  for (let iter = 0; iter < 3; iter++) {   // 推出一段后可能落进相邻的一段，多推几遍
+    let any = false;
+    for (const [i, j] of colCaps) {
+      const A = colPts[i], B = colPts[j];
+      _ab.subVectors(B.pos, A.pos);
+      const L2 = _ab.lengthSq();
+      const t = L2 > 1e-9 ? THREE.MathUtils.clamp(_ap.subVectors(p, A.pos).dot(_ab) / L2, 0, 1) : 0;
+      _cp.copy(A.pos).addScaledVector(_ab, t);
+      const r = A.radius + (B.radius - A.radius) * t + margin;
+      _cd.subVectors(p, _cp);
+      const d = _cd.length();
+      if (d >= r) continue;
+      if (d < 1e-6) _cd.set(0, 1, 0); else _cd.divideScalar(d);
+      p.copy(_cp).addScaledVector(_cd, r);
+      moved = any = true;
+    }
+    if (!any) break;
+  }
+  return moved;
+}
+
 // ------------------------------------------------------------ 每帧
 const clock = new THREE.Clock();
 let lastWall = performance.now();
@@ -1176,13 +1381,18 @@ renderer.setAnimationLoop(() => {
   updateTrack(dt);
   updateFollow(dt);
   updateLight(dt);
+  updateLamp(dt);
+  const preCtl = camera.position.distanceTo(controls.target);
   updateControls();
+  if (track.on && track.k === 0) zoomTrack(preCtl, camera.position.distanceTo(controls.target));
+  if (model && pushOutOfWhale(camera.position, CAM_MARGIN)) camera.lookAt(controls.target);
+  track.finalDist = camera.position.distanceTo(controls.target);
   ocean.render();
 });
 
 // 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
 window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE,
-  hunt, dyn, mouth, startHunt, get school() { return school; } };
+  hunt, dyn, mouth, startHunt, follow, track, get st() { return st; }, colPts: () => colPts, colCaps: () => colCaps, pushOutOfWhale, get school() { return school; } };
 </script>
 </body>
 </html>
