@@ -4,7 +4,10 @@
 
 - **来源**：Grab3D「Humpback Whale」 https://grab3d.com/models/animals/humpback-whale/
 - **授权**：CC0 1.0
-- `humpback-whale-rigged.glb` 是在它上面由 `tools/build_whale_rig.py` 加骨骼生成的
+- `humpback-whale-rigged.glb` 是在它上面由 `tools/build_whale_rig.py` 加骨骼生成的；
+  张嘴部分（`tools/whale_mouth.py`）沿唇线切开了口缝，补了口腔内部（上颚、口腔底、舌头、鲸须，
+  贴图为程序生成），下颌骨可张开约 60°，另有喉囊鼓起的形变目标 `pouch`。
+  网格分三块：身体（原贴图）、口腔、鲸须（alpha 裁切）
 
 ## sardine-fish.glb — 沙丁鱼
 

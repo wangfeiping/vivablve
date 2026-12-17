@@ -12,6 +12,8 @@
        胸鳍：肩胛骨 → 肱骨 → 桡骨 / 尺骨 → 腕骨 → 指骨 II–V（逐节）
      尾鳍、背鳍内部没有骨骼，不设骨头。
   3. 自动计算蒙皮权重（每顶点最多 4 根骨头）
+  3b. 张嘴（whale_mouth.py）：沿唇线切开口缝，补上颚、口腔底、舌头、鲸须（两个新材质、程序贴图），
+      重设下颌骨权重（最大张嘴约 60°），加喉囊形变目标 pouch
   4. 烘焙动作（定义见 whale_actions.py，例如 breach 跃身出海），导出为 glTF 动画片段
   5. 导出 GLB，并在每个关节节点 extras 中写入中文名、分组、骨尾坐标、是否参与蒙皮
 
@@ -289,6 +291,12 @@ bpy.ops.object.parent_set(type='ARMATURE_AUTO')
 bpy.ops.object.select_all(action='DESELECT')
 mesh_ob.select_set(True)
 bpy.context.view_layer.objects.active = mesh_ob
+# 张嘴：自动权重算完后切开口缝（切开的网格上热扩散权重会失败；拆开的顶点沿用原权重），
+# 再补口腔内部、鲸须，重设下颌权重，加喉囊形变目标（见 whale_mouth.py）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import whale_mouth  # noqa: E402
+
+whale_mouth.finish(mesh_ob, whale_mouth.cut_lips(mesh_ob, SNOUT_Y))
 bpy.ops.object.vertex_group_limit_total(group_select_mode='ALL', limit=4)
 bpy.ops.object.vertex_group_normalize_all(group_select_mode='ALL', lock_active=False)
 
@@ -299,7 +307,6 @@ print(f'[rig] 实际影响网格的骨骼: {len(used)} / {n_def}；未影响: '
       f'{sorted(n for n, m in META.items() if m["deform"] and n not in used)}')
 
 # ---------------------------------------------------------------- 动作
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import whale_actions  # noqa: E402
 
 ctx = {

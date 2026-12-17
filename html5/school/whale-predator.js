@@ -7,7 +7,7 @@
 //   scene.add(whale.object);
 //   每帧：whale.update(dt, school.centroid);
 //         school.setPredators(whale.points);   // 身体上 7 个点（头 → 尾鳍）+ 每侧胸鳍 3 个点，带半径和速度
-//   whale.lunge()  立刻冲向鱼群
+//   whale.lunge()  立刻冲向鱼群（离鱼群近了张嘴、喉囊鼓起，穿过后闭嘴，喉囊慢慢瘪下去）
 //   whale.pushOut(camera.position, 0.5)  点在鲸鱼身体里或离体表不到 0.5 米时推到体外（防镜头穿模）
 //
 // 游动动作沿用 whale.html 的做法（简化版）：先把静止姿势里上翘的尾巴放直，
@@ -22,6 +22,11 @@ const smooth = (x, a, b) => THREE.MathUtils.smoothstep(x, a, b);
 const SAMPLE_BONES = [['skull', 0.85], ['skull', 0.3], ['T4', 0], ['L2', 0], ['Ca4', 0], ['Ca12', 0], ['Ca19', 0]];
 // 胸鳍（约 4 米长）：鳍根、中段、鳍尖，半径固定
 const FIN_SAMPLES = [['humerus', 1, 0.5], ['digit3_3', 1, 0.4], ['digit3_8', 1, 0.3]];
+// 下颌（张嘴时跟着下颌骨转）：沿下颌骨取 3 个点，半径固定
+const JAW_SAMPLES = [[0.35, 0.55], [0.7, 0.45], [1.0, 0.4]];
+// 喉囊：腹中线上距吻端 2 / 3.5 / 5 米处各一个点，喉囊鼓起时向下移、变大
+const POUCH_SAMPLES = [2.0, 3.5, 5.0];
+const JAW_MAX = 60 * Math.PI / 180;                    // 最大张嘴角度（与模型的口腔深度相配）
 
 export class WhalePredator {
   constructor(opts = {}) {
@@ -42,6 +47,9 @@ export class WhalePredator {
     this.phase = 0;
     this.yawRate = 0;
     this.turnRate = new THREE.Vector3();                // 朝向的角速度（rad/s，轴 × 大小）
+    this.jaw = 0;                                       // 张嘴 0–1（× JAW_MAX）
+    this.pouch = 0;                                     // 喉囊鼓起 0–1（形变目标 pouch）
+    this.openDistance = opts.openDistance ?? 12;        // 冲刺时嘴离鱼群多近开始张嘴（米）
     this.points = [];
   }
 
@@ -58,8 +66,15 @@ export class WhalePredator {
     this.length = box.max.z - box.min.z;
     this.bones = []; this.byName = {};
     let mesh;
+    this._pouchMeshes = [];
     model.traverse((o) => {
-      if (o.isSkinnedMesh) { o.frustumCulled = false; mesh = o; }
+      if (o.isSkinnedMesh) {
+        o.frustumCulled = false;
+        // 身体、口腔、鲸须是三块网格（三个材质）；取顶点最多的身体量尺寸
+        if (!mesh || o.geometry.attributes.position.count > mesh.geometry.attributes.position.count) mesh = o;
+        const k = o.morphTargetDictionary?.pouch;
+        if (k !== undefined) this._pouchMeshes.push([o, k]);
+      }
       if (o.isBone && o.userData.group) {
         const u = o.userData;
         u.restQuat = o.quaternion.clone();
@@ -112,6 +127,45 @@ export class WhalePredator {
         prev = this.points.length - 1;
       }
     }
+    // 下颌：左右下颌骨各 3 个点（从颞下颌关节到下颌尖），连成胶囊
+    for (const side of ['L', 'R']) {
+      const b = this.byName[`mandible_${side}`];
+      if (!b) continue;
+      const h = b.getWorldPosition(new THREE.Vector3());
+      const t = new THREE.Vector3(...b.userData.tail).add(model.position);
+      let prev = -1;
+      for (const [f, radius] of JAW_SAMPLES) {
+        this._samples.push({ bone: b, local: b.worldToLocal(h.clone().lerp(t, f)), radius });
+        this.points.push({ position: new THREE.Vector3(), velocity: this.velocity, radius });
+        if (prev >= 0) this._capsules.push([prev, this.points.length - 1]);
+        prev = this.points.length - 1;
+      }
+    }
+    // 喉囊：腹中线最低点上方 0.3 米处；口角之前挂在下颌骨上，之后挂在最近的椎骨上。
+    // 半径和位置随 this.pouch 变（见 _place），连成一串胶囊
+    const zSnout = box.max.z - c.z;
+    let prevP = -1;
+    for (const d of POUCH_SAMPLES) {
+      const z = zSnout - d;
+      let lo = Infinity;
+      for (const q of verts) if (Math.abs(q.z - z) < 0.2 && Math.abs(q.x) < 0.3) lo = Math.min(lo, q.y);
+      if (!isFinite(lo)) continue;
+      const p = new THREE.Vector3(0, lo + 0.3, z);
+      const down = p.clone().add(new THREE.Vector3(0, -1, 0));
+      let b = d < 3.4 ? this.byName.mandible_L : null;
+      if (!b) {
+        let bd = Infinity;
+        for (const s of this.spine.concat(this.byName.skull ? [this.byName.skull] : [])) {
+          const dd = s.getWorldPosition(new THREE.Vector3()).distanceTo(p);
+          if (dd < bd) { bd = dd; b = s; }
+        }
+      }
+      const radius = 0.35;
+      this._samples.push({ bone: b, local: b.worldToLocal(p.clone()), down: b.worldToLocal(down).sub(b.worldToLocal(p.clone())), radius, pouch: true });
+      this.points.push({ position: new THREE.Vector3(), velocity: this.velocity, radius });
+      if (prevP >= 0) this._capsules.push([prevP, this.points.length - 1]);
+      prevP = this.points.length - 1;
+    }
     // 尾鳍没有骨头：从网格里找左右鳍尖（尾部 3 米内 |x| 最大的顶点），挂在离它最近的尾椎上，
     // 鳍尖 – 尾鳍中点 – 鳍尖连成两段薄胶囊。只用来防镜头穿模，不放进 points（不改变鱼的避让）
     this._extra = [];
@@ -137,6 +191,18 @@ export class WhalePredator {
   }
 
   lunge() { if (this.model) { this.state = 'lunge'; this.stateTime = 0; this._closest = Infinity; } }
+
+  // 张嘴和喉囊：冲刺时嘴离鱼群近于 openDistance 就张嘴（约 1.2 秒张满），嘴张开一半以上喉囊开始鼓；
+  // 穿过鱼群 1 秒后闭嘴（约 2 秒），喉囊在嘴闭上后约 12 秒慢慢瘪下去（滤水）
+  _mouth(dt, mouthDist) {
+    let jawT = 0;
+    if (this.state === 'lunge' && mouthDist < this.openDistance) jawT = 1;
+    if (this.state === 'pass' && this.stateTime < 1) jawT = 1;
+    const jr = jawT > this.jaw ? dt / 1.2 : dt / 2.0;
+    this.jaw += THREE.MathUtils.clamp(jawT - this.jaw, -jr, jr);
+    if (this.jaw > 0.5) this.pouch = Math.min(1, this.pouch + dt / 1.5);
+    else if (this.jaw < 0.05) this.pouch = Math.max(0, this.pouch - dt / 12);
+  }
 
   // 模型静止姿势里尾柄上翘 30–40°，游弋时先把每节尾椎放直（与 whale.html 的 restTailCurl 相同）
   _restTailCurl(model) {
@@ -176,6 +242,7 @@ export class WhalePredator {
       wantSpeed = this.lungeSpeed; maxTurn = 0.5;
       // 嘴到过鱼群 4 米以内、现在又在远离，就算穿过了（冲了 40 秒还没到也放弃）
       const d = head.distanceTo(target);
+      this._mouthDist = d;
       this._closest = Math.min(this._closest, d);
       if ((this._closest < 4 && d > this._closest + 1) || this.stateTime > 40) { this.state = 'pass'; this.stateTime = 0; }
     } else {
@@ -213,6 +280,7 @@ export class WhalePredator {
     this.position.addScaledVector(this.velocity, dt);
     // 摆尾：游得越快摆得越快（约 0.25–0.4 Hz）
     this.phase += 2 * Math.PI * (0.1 + 0.075 * this.speed) * dt;
+    this._mouth(dt, this.state === 'lunge' ? this._mouthDist ?? Infinity : Infinity);
     this._place(dt);
   }
 
@@ -236,10 +304,19 @@ export class WhalePredator {
     });
     // 胸鳍：略微张开，随摆尾轻轻上下
     for (const [s, sg] of [['L', 1], ['R', -1]]) this._rot(this.byName[`humerus_${s}`], AX_Z, sg * (0.1 + 0.08 * Math.sin(this.phase - 1.2) + 0.15 * Math.abs(turn)));
+    // 张嘴：两块下颌骨绕横轴向下转；喉囊用形变目标
+    const jawA = JAW_MAX * smooth(this.jaw, 0, 1);
+    this._rot(this.byName.mandible_L, AX_X, jawA);
+    this._rot(this.byName.mandible_R, AX_X, jawA);
+    for (const [m, k] of this._pouchMeshes) m.morphTargetInfluences[k] = this.pouch;
     this.object.updateMatrixWorld(true);
     for (let k = 0; k < this._samples.length; k++) {
-      const s = this._samples[k];
-      this.points[k].position.copy(s.local).applyMatrix4(s.bone.matrixWorld);
+      const s = this._samples[k], pt = this.points[k];
+      if (s.pouch) {
+        // 喉囊点：鼓起时向下移 0.6 米、半径加 1.0 米（模型里腹面最多鼓出约 1.1 米，两侧也向外鼓）
+        pt.position.copy(s.down).multiplyScalar(0.6 * this.pouch).add(s.local).applyMatrix4(s.bone.matrixWorld);
+        pt.radius = s.radius + 1.0 * this.pouch;
+      } else pt.position.copy(s.local).applyMatrix4(s.bone.matrixWorld);
     }
     for (let k = 0; k < this._extra.length; k++) {
       const s = this._extra[k];

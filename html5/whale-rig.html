@@ -72,7 +72,8 @@
   <div id="tests">
   <div class="row"><label for="o-swim">游动</label><input type="checkbox" id="o-swim"></div>
   <div class="row"><label for="o-speed">游动速度</label><input type="range" id="o-speed" min="0.2" max="2" step="0.1" value="1"><output id="v-speed">1.0</output></div>
-  <div class="row"><label for="o-jaw">张嘴</label><input type="range" id="o-jaw" min="0" max="30" step="1" value="0"><output id="v-jaw">0°</output></div>
+  <div class="row"><label for="o-jaw">张嘴</label><input type="range" id="o-jaw" min="0" max="60" step="1" value="0"><output id="v-jaw">0°</output></div>
+  <div class="row"><label for="o-pouch">喉囊鼓起</label><input type="range" id="o-pouch" min="0" max="1" step="0.05" value="0"><output id="v-pouch">0.00</output></div>
   <div class="row"><label for="o-fin">胸鳍上下</label><input type="range" id="o-fin" min="-40" max="40" step="1" value="0"><output id="v-fin">0°</output></div>
   <div class="row"><label for="o-fold">胸鳍弯曲</label><input type="range" id="o-fold" min="-30" max="30" step="1" value="0"><output id="v-fold">0°</output></div>
   <div class="row"><label for="o-twist">尾鳍扭转</label><input type="range" id="o-twist" min="-30" max="30" step="1" value="0"><output id="v-twist">0°</output></div>
@@ -173,6 +174,7 @@ addEventListener('resize', resize);
 resize();
 
 let model, materials = [], bones = [], byName = {}, home, radius = 1;
+const pouchMeshes = [];                                  // 带「喉囊」形变目标的网格（身体、口腔各一块）
 let mixer, breachAction, restPlacement;
 let boneLines, jointPts;
 const hiddenGroups = new Set();
@@ -192,6 +194,8 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
       o.castShadow = o.receiveShadow = true;
       o.frustumCulled = false;
       for (const m of [].concat(o.material)) if (!materials.includes(m)) { materials.push(m); ocean.patchMaterial(m); }
+      const k = o.morphTargetDictionary?.pouch;
+      if (k !== undefined) pouchMeshes.push([o, k]);
     }
     if (o.isBone && o.userData.group) {
       const u = o.userData;
@@ -381,6 +385,7 @@ function animatePose(dt) {
   }
   const jaw = +$('o-jaw').value * deg;
   addRot(byName['mandible_L'], AX_X, jaw); addRot(byName['mandible_R'], AX_X, jaw);
+  for (const [m, k] of pouchMeshes) m.morphTargetInfluences[k] = +$('o-pouch').value;
   const fin = +$('o-fin').value * deg, fold = +$('o-fold').value * deg;
   for (const s of ['L', 'R']) {
     const sg = s === 'L' ? 1 : -1;
@@ -405,12 +410,14 @@ function setSkinOpacity(v) {
 $('o-skin').addEventListener('input', (e) => setSkinOpacity(+e.target.value));
 $('o-bones').addEventListener('change', (e) => { boneLines.visible = jointPts.visible = e.target.checked; });
 $('o-rotate').addEventListener('change', (e) => { controls.autoRotate = e.target.checked; });
-for (const [id, unit] of [['speed', ''], ['jaw', '°'], ['fin', '°'], ['fold', '°'], ['twist', '°']]) {
-  $('o-' + id).addEventListener('input', (e) => { $('v-' + id).textContent = (id === 'speed' ? (+e.target.value).toFixed(1) : e.target.value) + unit; });
+for (const [id, unit] of [['speed', ''], ['jaw', '°'], ['pouch', ''], ['fin', '°'], ['fold', '°'], ['twist', '°']]) {
+  const fmt = { speed: 1, pouch: 2 }[id];
+  $('o-' + id).addEventListener('input', (e) => { $('v-' + id).textContent = (fmt ? (+e.target.value).toFixed(fmt) : e.target.value) + unit; });
 }
 $('b-pose').addEventListener('click', () => {
   $('o-swim').checked = false; swimT = 0;
   for (const id of ['jaw', 'fin', 'fold', 'twist']) { $('o-' + id).value = 0; $('v-' + id).textContent = '0°'; }
+  $('o-pouch').value = 0; $('v-pouch').textContent = '0.00';
 });
 $('b-reset').addEventListener('click', () => {
   if (!home) return;
