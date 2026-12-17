@@ -31,6 +31,20 @@
   #hunt-info { position: fixed; right: 16px; bottom: 156px; font-size: 12px; text-align: right; pointer-events: none;
     color: #dce6ee; text-shadow: 0 1px 2px rgba(0, 0, 0, .7); font-variant-numeric: tabular-nums; }
   #hunt-info:empty { display: none; }
+  #pad #live.rec { background: rgba(214, 60, 60, .7); animation: rec 1s ease-in-out infinite alternate; }
+  @keyframes rec { to { background: rgba(214, 60, 60, .35); } }
+  /* 实况照片：录完后在左下角显示首帧和保存按钮 */
+  #live-panel { position: fixed; left: 16px; bottom: 16px; width: min(260px, calc(100vw - 180px)); padding: 10px; border-radius: 10px;
+    background: rgba(11, 21, 32, .8); box-shadow: inset 0 0 0 1px rgba(220, 230, 238, .25); font-size: 13px; }
+  #live-panel[hidden] { display: none; }
+  #live-panel img { display: block; width: 100%; border-radius: 6px; margin-bottom: 8px; }
+  #live-panel img:not([src]) { display: none; }
+  #live-panel .row { display: flex; gap: 8px; margin-top: 8px; }
+  #live-panel .row:empty { display: none; }
+  #live-panel button { all: unset; flex: 1; text-align: center; padding: 5px 0; border-radius: 6px; cursor: pointer;
+    background: rgba(95, 178, 232, .55); }
+  #live-panel button.plain { background: rgba(220, 230, 238, .12); }
+  #live-panel button:focus-visible { box-shadow: inset 0 0 0 2px #5fb2e8; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -58,12 +72,19 @@
   <button style="grid-area: 3 / 1" id="lamp" title="水下灯光（与沙丁鱼鱼群页面一样明亮，再按一次恢复）" aria-label="水下灯光" aria-pressed="false">
     <svg viewBox="0 0 32 20" aria-hidden="true"><path fill="currentColor" d="M16 1.5a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6v.6h5.6v-.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 16 1.5ZM13.2 15.6h5.6v1.3h-5.6Zm1 2.1h3.6v.8h-3.6ZM6 8.5h3.2v1.2H6Zm16.8 0H26v1.2h-3.2ZM8.4 2.6l2.3 2.2-.9.9-2.3-2.2Zm15.2 0 .9.9-2.3 2.2-.9-.9Z"/></svg>
   </button>
+  <button style="grid-area: 3 / 3" id="live" title="实况照片：录制 3 秒画面，以首帧为照片，生成苹果“照片”可用的实况照片（JPG + MOV）" aria-label="录制实况照片">
+    <svg viewBox="0 0 32 20" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="6" y="1.5" width="20" height="17" rx="1"/><rect x="8.6" y="4.1" width="14.8" height="11.8" stroke-width="1"/>
+      <path d="M9.5 14.5l4-4.6 2.8 3 2-2 3.6 3.6"/><circle cx="19.6" cy="7.2" r="1.3"/>
+    </g></svg>
+  </button>
   <button style="grid-area: 3 / 2" data-dir="down" title="镜头下移" aria-label="镜头下移">▼</button>
   <button style="grid-area: 2 / 2" id="aim" title="镜头对准鲸鱼" aria-label="镜头对准鲸鱼">
     <svg viewBox="0 0 32 20" aria-hidden="true"><path fill="currentColor" d="M2 11C2 7 7 5 13 5.5C19 6 23 8 26 9.5L29 6.5C29.6 6 30.4 6.4 30 7.2L28.4 10L30.6 12.6C31 13.3 30.2 13.8 29.6 13.3L26.6 11.2C23 13 18 14.6 12 14.4L10 17.6C9.6 18.2 8.8 18 8.9 17.3L9.6 14.2C5 13.8 2 13 2 11Z"/></svg>
   </button>
 </div>
 <div id="hunt-info" aria-live="polite"></div>
+<div id="live-panel" hidden aria-live="polite"><img alt="实况照片首帧"><div id="live-msg"></div><div class="row"></div></div>
 <div id="loading"><div><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
 
 <script type="module">
@@ -84,12 +105,14 @@
 // 吃完后追上航线、平滑回到时间轴的动作（见“捕食沙丁鱼”一节）。鱼群到位后镜头自动跟踪鱼群（再按按钮停止），
 // 鱼群在时水下逐渐变亮，鱼群变小时逐渐恢复。
 // 灯光按钮（左下）：水下亮度与 sardine-school.html 相同，再按一次恢复。
+// 画框按钮（右下）：录 3 秒画面，以首帧为照片，生成实况照片（见“实况照片”一节）。
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OceanEnvironment } from './env/ocean.js';
 import { DEFAULT_HOUR } from './env/daylight.js';
 import { SardineSchool } from './school/sardine-school.js';
+import { LivePhotoRecorder, makePvtZip } from './env/livephoto.js';
 
 const MODEL_URL = './models/humpback-whale-rigged.glb';
 const $ = (id) => document.getElementById(id);
@@ -1273,6 +1296,72 @@ function updateLamp(dt) {
   ocean.setUnderwaterLight?.(smooth(lamp.w, 0, 1));      // 旧版 env/ocean.js 被缓存时没有这个方法：跳过
 }
 
+// ------------------------------------------------------------ 实况照片
+// 画框按钮：从下一帧起把画布录 3 秒（30 帧/秒，H.264），首帧做照片；录完在左下角显示首帧，
+// “保存”：触屏设备上用系统分享同名的 .JPG 和 .MOV；其他设备下载一个 zip，解压得到 NAME.pvt 包
+// （照片 + 视频 + metadata.plist，Mac 上双击或拖进“照片”导入为一张实况照片，也能整个隔空投送到 iPhone）。
+// 录制中再按一次取消。画面每帧渲染完以后在同一帧里取（见“每帧”最后）
+const live = { rec: null, files: null, zip: null, url: null };
+const livePanel = $('live-panel'), liveImg = livePanel.querySelector('img'), liveRow = livePanel.querySelector('.row');
+function liveShow(msg, buttons = []) {
+  livePanel.hidden = false;
+  $('live-msg').textContent = msg;
+  liveRow.replaceChildren(...buttons.map(([text, fn, plain]) => {
+    const b = document.createElement('button');
+    b.textContent = text;
+    if (plain) b.className = 'plain';
+    b.addEventListener('click', fn);
+    return b;
+  }));
+}
+function liveClose() {
+  livePanel.hidden = true;
+  if (live.url) URL.revokeObjectURL(live.url);
+  live.url = live.files = live.zip = null;
+  liveImg.removeAttribute('src');
+}
+function liveSetBtn(on) {
+  $('live').classList.toggle('rec', on);
+  $('live').setAttribute('aria-label', on ? '取消录制实况照片' : '录制实况照片');
+}
+$('live').addEventListener('click', async () => {
+  if (live.rec) { live.rec.cancel(); live.rec = null; liveSetBtn(false); liveShow('已取消录制', [['关闭', liveClose, true]]); return; }
+  liveClose();
+  const rec = new LivePhotoRecorder(canvas, { seconds: 3, fps: 30 });
+  try { await rec.start(); } catch (e) { liveShow(`不能录制实况照片：${e.message}`, [['关闭', liveClose, true]]); return; }
+  live.rec = rec;
+  liveSetBtn(true);
+});
+async function liveFinish(rec) {
+  live.rec = null;
+  liveSetBtn(false);
+  liveShow('正在生成实况照片…');
+  try {
+    const { jpeg, mov, name, stats } = await rec.finish();
+    live.files = [new File([jpeg], `${name}.JPG`, { type: 'image/jpeg' }), new File([mov], `${name}.MOV`, { type: 'video/quicktime' })];
+    live.zip = new File([await makePvtZip(name, jpeg, mov)], `${name}.pvt.zip`, { type: 'application/zip' });
+    live.url = URL.createObjectURL(jpeg);
+    liveImg.src = live.url;
+    const slow = stats.fps < 24 ? (stats.dropped > 0 ? `；编码跟不上，丢了 ${stats.dropped} 帧` : `；页面只有 ${stats.renderFps.toFixed(0)} 帧/秒，视频会卡`) : '';
+    liveShow(`${name}（${stats.w}×${stats.h}，${stats.fps.toFixed(0)} 帧/秒${slow}，${(mov.size / 1048576).toFixed(1)} MB）：触屏设备上分享 JPG + MOV；电脑上下载 .pvt.zip，解压后的 .pvt 包导入“照片”即为实况照片`,
+      [['保存', liveSave], ['关闭', liveClose, true]]);
+  } catch (e) {
+    liveShow(`生成实况照片失败：${e.message}`, [['关闭', liveClose, true]]);
+  }
+}
+async function liveSave() {
+  const files = live.files;
+  if (!files) return;
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files })) {
+    try { await navigator.share({ files }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(live.zip);
+  a.download = live.zip.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
 // ------------------------------------------------------------ 防穿模：镜头不进入鲸鱼体内
 // 身体、胸鳍、尾鳍、下颌近似成一串胶囊体（两端半径不同），点挂在骨骼上随动作移动（做法与 school/whale-predator.js 相同）：
 //   身体：头骨两点 + 每节椎骨，半径取静止姿势下该处身体上下厚度的一半（头部取宽、高中较大的一半）
@@ -1437,6 +1526,7 @@ renderer.setAnimationLoop(() => {
   if (model && pushOutOfWhale(camera.position, CAM_MARGIN)) camera.lookAt(controls.target);
   track.finalDist = camera.position.distanceTo(controls.target);
   ocean.render();
+  if (live.rec?.encoder) { live.rec.capture(); if (live.rec.done) liveFinish(live.rec); }
 });
 
 // 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
