@@ -1,4 +1,4 @@
-// 沙丁鱼鱼群：GPU 实例化渲染（LOD1 / LOD2 两级）+ CPU 群体行为模拟。
+// 沙丁鱼鱼群：GPU 实例化渲染（LOD1 / LOD2 两级，可选加 LOD3 成三级）+ CPU 群体行为模拟。
 //
 // 约定：与座头鲸场景一致，1 单位 = 1 米，海面在 y = 0；鱼头朝模型的 +Z。
 // 用法：
@@ -9,6 +9,7 @@
 //         school.update(dt, camera);
 //   school.spawn(center, heading)       在 center 处重新放满 capacity 条鱼，朝 heading 游
 //   school.travelTo(point, speed)       整群以 speed（米/秒）快速游到 point，到了以后在那里巡游（point 成为新的中心）
+//   school.lod3 = true; school.lod3Distance = 12   三级：近于 lodDistance 用 LOD1，到 lod3Distance 用 LOD2，再远用 LOD3
 //   school.removeFish(i)                去掉第 i 条鱼（被吃掉）；count 是还活着的鱼数，最后一条鱼换到 i 的位置
 //
 // 运动形态（见 mode）：
@@ -81,6 +82,8 @@ export class SardineSchool {
     this.center = (opts.center ?? new THREE.Vector3(0, -6, 0)).clone();
     this.mode = opts.mode ?? 'auto';                    // 'auto' | 'cruise' | 'ball'
     this.lodDistance = opts.lodDistance ?? 4;           // 近于此距离用 LOD1，远处用 LOD2（米）
+    this.lod3 = opts.lod3 ?? false;                     // 三级：远于 lod3Distance 的鱼改用 LOD3（20 面）
+    this.lod3Distance = opts.lod3Distance ?? 12;
     this.surfaceY = opts.surfaceY ?? 0;
     this.object = new THREE.Group();
     this.object.name = 'sardine-school';
@@ -88,7 +91,7 @@ export class SardineSchool {
     this.state = 'cruise';                              // 自动模式下当前的形态
     this.calmTime = 999;                                // 距上次受到攻击的秒数
     this.time = 0;
-    this.stats = { lod1: 0, lod2: 0, tris: 0, simMs: 0 };
+    this.stats = { lod1: 0, lod2: 0, lod3: 0, tris: 0, simMs: 0 };
     this.debugLodColors = false;
     this._target = this.center.clone();
     this._ballCenter = this.center.clone();
@@ -105,8 +108,9 @@ export class SardineSchool {
     const src = {};
     gltf.scene.traverse((o) => { if (o.isMesh) src[o.name] = o; });
     this.meshes = [];
-    for (const [name, tint] of [['sardine_LOD1', 0x66ff88], ['sardine_LOD2', 0xff8866]]) {
+    for (const [name, tint] of [['sardine_LOD1', 0x66ff88], ['sardine_LOD2', 0xff8866], ['sardine_LOD3', 0x66aaff]]) {
       const m = src[name];
+      if (!m && name === 'sardine_LOD3') continue;     // 没有 LOD3 的模型只能用两级
       if (!m) throw new Error(`模型里没有 ${name}`);
       const g = m.geometry.clone();
       g.deleteAttribute('skinIndex');
@@ -241,7 +245,7 @@ export class SardineSchool {
   // ---------------------------------------------------------- 每帧
   update(dt, camera) {
     if (!this.meshes) return;
-    if (this.count <= 0) { for (const m of this.meshes) m.count = 0; this.stats.lod1 = this.stats.lod2 = this.stats.tris = 0; return; }
+    if (this.count <= 0) { for (const m of this.meshes) m.count = 0; this.stats.lod1 = this.stats.lod2 = this.stats.lod3 = this.stats.tris = 0; return; }
     const t0 = performance.now();
     dt = Math.min(dt, 0.1);
     // 每步不超过 1/45 秒；一帧最多 3 步（帧率太低时宁可模拟变慢，也不让计算越积越多）
@@ -263,10 +267,15 @@ export class SardineSchool {
     // 巡游目标：在中心附近沿一条缓慢的 8 字形路线移动，整群跟着转向
     const w = 0.045, t = this.time, k = this.wander;
     this._target.set(c.x + 7 * k * Math.sin(w * t), c.y + 1.2 * k * Math.sin(w * 1.7 * t), c.z + 4 * k * Math.sin(2 * w * t));
-    // 快速游向某处：目标就是那里；重心到了 1.5 米以内就结束，开始巡游
+    // 快速游向某处：目标就是那里。重心水平方向到了 1.5 米以内就结束，开始巡游——
+    // 只看水平距离：赶路时上下方向的转向很弱（见 _mig.y），鱼群常比目标高或低一两米，按三维距离可能永远到不了；
+    // 再加一个时限（按直线距离和速度估算的两倍再加 10 秒），以防被捕食者打乱后一直绕不过来
     if (this.travel) {
-      this._target.copy(this.travel.target);
-      if (this._centroid.distanceTo(this.travel.target) < 1.5) { this.travel = null; this.time = 0; }
+      const tr = this.travel;
+      tr.t = (tr.t ?? 0) + dt;
+      tr.limit ??= 2 * Math.hypot(tr.target.x - this._centroid.x, tr.target.z - this._centroid.z) / tr.speed + 10;
+      this._target.copy(tr.target);
+      if (Math.hypot(this._centroid.x - tr.target.x, this._centroid.z - tr.target.z) < 1.5 || tr.t > tr.limit) { this.travel = null; this.time = 0; }
     }
     // 整群的前进方向：重心指向目标点（所有鱼朝同一个方向，而不是同一个点，鱼群不会被压成一团）
     this._mig.copy(this._target).sub(this._centroid);
@@ -468,14 +477,15 @@ export class SardineSchool {
   // ---------------------------------------------------------- 写入实例数据
   _writeInstances(camera) {
     const n = this.count, L = this.fishLength;
-    const [m1, m2] = this.meshes;
-    const a1 = m1.geometry.attributes.aSwim.array, a2 = m2.geometry.attributes.aSwim.array;
-    const e1 = m1.instanceMatrix.array, e2 = m2.instanceMatrix.array;
+    const ms = this.meshes, A = ms.map((m) => m.geometry.attributes.aSwim.array), E = ms.map((m) => m.instanceMatrix.array);
+    const cnt = [0, 0, 0];
     const cp = camera.position;
-    const near2 = this.lodDistance ** 2, far2 = (this.lodDistance * 1.12) ** 2;   // 有一段缓冲，避免来回跳
+    // 每级的切换距离都有 12% 的缓冲，避免在边界上来回跳；LOD3 的起始距离不小于 LOD2 的
+    const near2 = this.lodDistance ** 2, far2 = (this.lodDistance * 1.12) ** 2;
+    const use3 = this.lod3 && ms.length > 2, d3 = Math.max(this.lod3Distance, this.lodDistance * 1.12);
+    const near3 = d3 ** 2, far3 = (d3 * 1.12) ** 2;
     const dt = this._lastWrite ? Math.min((performance.now() - this._lastWrite) / 1000, 0.1) : 1 / 60;
     this._lastWrite = performance.now();
-    let c1 = 0, c2 = 0;
     for (let i = 0; i < n; i++) {
       const o = i * 3;
       const px = this.pos[o], py = this.pos[o + 1], pz = this.pos[o + 2];
@@ -508,9 +518,14 @@ export class SardineSchool {
       const ryx = yx * cr - xx * sr, ryy = yy * cr - xy * sr, ryz = yz * cr - xz * sr;
       // LOD：按到相机的距离（带缓冲）
       const d2 = (px - cp.x) ** 2 + (py - cp.y) ** 2 + (pz - cp.z) ** 2;
-      if (d2 < near2) this.lod[i] = 1; else if (d2 > far2) this.lod[i] = 2;
-      let e, a, k;
-      if (this.lod[i] === 1) { e = e1; a = a1; k = c1++; } else { e = e2; a = a2; k = c2++; }
+      let l = this.lod[i] || 2;
+      if (d2 < near2) l = 1;
+      else if (l === 1 && d2 > far2) l = 2;
+      if (use3) { if (d2 > far3) l = 3; else if (l === 3 && d2 < near3) l = 2; }
+      else if (l === 3) l = 2;
+      if (l === 2 && d2 < near2) l = 1;
+      this.lod[i] = l;
+      const e = E[l - 1], a = A[l - 1], k = cnt[l - 1]++;
       const m = k * 16;
       e[m] = rxx; e[m + 1] = rxy; e[m + 2] = rxz; e[m + 3] = 0;
       e[m + 4] = ryx; e[m + 5] = ryy; e[m + 6] = ryz; e[m + 7] = 0;
@@ -519,10 +534,14 @@ export class SardineSchool {
       const q = k * 4;
       a[q] = this.phase[i]; a[q + 1] = this.amp[i]; a[q + 2] = this.bend[i]; a[q + 3] = 0;
     }
-    m1.count = c1; m2.count = c2;
-    for (const m of this.meshes) { m.instanceMatrix.needsUpdate = true; m.geometry.attributes.aSwim.needsUpdate = true; }
-    this.stats.lod1 = c1; this.stats.lod2 = c2;
-    this.stats.tris = c1 * m1.userData.tris + c2 * m2.userData.tris;
+    let tris = 0;
+    ms.forEach((m, j) => {
+      m.count = cnt[j];
+      m.instanceMatrix.needsUpdate = true; m.geometry.attributes.aSwim.needsUpdate = true;
+      tris += cnt[j] * m.userData.tris;
+    });
+    this.stats.lod1 = cnt[0]; this.stats.lod2 = cnt[1]; this.stats.lod3 = cnt[2];
+    this.stats.tris = tris;
   }
 
   get centroid() { return this._centroid; }

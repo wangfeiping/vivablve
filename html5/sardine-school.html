@@ -70,7 +70,9 @@
   <div class="btns"><button id="b-dash">冲向鱼群</button></div>
 
   <h2>细节分级</h2>
-  <div class="row"><label for="o-lod">LOD1 距离</label><input type="range" id="o-lod" min="0" max="20" step="0.5" value="4"><output id="v-lod">4.0 m</output></div>
+  <div class="row"><label for="o-lod3">三级（加 LOD3）</label><input type="checkbox" id="o-lod3"></div>
+  <div class="row"><label for="o-lod" id="l-lod">LOD1 距离</label><input type="range" id="o-lod" min="0" max="20" step="0.5" value="4"><output id="v-lod">4.0 m</output></div>
+  <div class="row" id="r-lod3" hidden><label for="o-lod3d">LOD3 起始</label><input type="range" id="o-lod3d" min="1" max="40" step="0.5" value="12"><output id="v-lod3d">12.0 m</output></div>
   <div class="row"><label for="o-lodc">按级别着色</label><input type="checkbox" id="o-lodc"></div>
 
   <h2>镜头</h2>
@@ -83,7 +85,8 @@
   <div class="btns"><button id="b-reset">重置视角</button></div>
   <div class="hint">鲸鱼平时在约 22 米外绕着鱼群游，每 25–40 秒冲向鱼群一次（也可以点按钮）。<br>
     自动形态：平时巡游；被鲸鱼冲击后结成鱼球打转，平静 18 秒后散开。<br>
-    按级别着色：绿色 LOD1（约 800 面），橙色 LOD2（约 200 面）。<br>左键旋转 · 右键平移 · 滚轮缩放</div>
+    细节分级：两级时近于“LOD1 距离”用 LOD1，更远用 LOD2；三级时 LOD2 从“LOD2 起始”用到“LOD3 起始”，更远用 LOD3。<br>
+    按级别着色：绿色 LOD1（约 800 面），橙色 LOD2（约 200 面），蓝色 LOD3（20 面）。<br>左键旋转 · 右键平移 · 滚轮缩放</div>
 </div>
 
 <div class="credit">模型：<a href="https://mint.gg/free-3d-models/sardine-fish" target="_blank" rel="noopener">Mint Sardine Fish</a>（CC0）· <a href="https://grab3d.com/models/animals/humpback-whale/" target="_blank" rel="noopener">Grab3D Humpback Whale</a>（CC0）· 鱼群：school/sardine-school.js</div>
@@ -176,7 +179,8 @@ let school = null;
 async function makeSchool(count) {
   if (school) { scene.remove(school.object); for (const m of school.meshes) { m.geometry.dispose(); m.material.dispose(); } }
   $('loading').style.display = '';
-  const s = new SardineSchool({ count, center: CENTER, mode: $('o-mode').value, lodDistance: +$('o-lod').value });
+  const s = new SardineSchool({ count, center: CENTER, mode: $('o-mode').value, lodDistance: +$('o-lod').value,
+    lod3: $('o-lod3').checked, lod3Distance: +$('o-lod3d').value });
   try {
     await s.load(MODEL_URL);
   } catch (err) {
@@ -204,7 +208,22 @@ function resetView() {
 $('o-count').addEventListener('change', (e) => makeSchool(+e.target.value));
 $('o-mode').addEventListener('change', (e) => { if (school) school.mode = e.target.value; });
 $('o-speed').addEventListener('input', (e) => { $('v-speed').textContent = (+e.target.value).toFixed(2); });
-$('o-lod').addEventListener('input', (e) => { $('v-lod').textContent = (+e.target.value).toFixed(1) + ' m'; if (school) school.lodDistance = +e.target.value; });
+// 细节分级：两级时一个滑块（LOD1 距离 = LOD2 的起始距离）；三级时再加 LOD3 起始，LOD3 起始不小于 LOD2 起始
+function applyLod(changed) {
+  const three = $('o-lod3').checked;
+  let d1 = +$('o-lod').value, d3 = +$('o-lod3d').value;
+  if (three && d3 < d1) {
+    if (changed === 'lod3') { d1 = d3; $('o-lod').value = d1; } else { d3 = d1; $('o-lod3d').value = d3; }
+  }
+  $('l-lod').textContent = three ? 'LOD2 起始' : 'LOD1 距离';
+  $('r-lod3').hidden = !three;
+  $('v-lod').textContent = d1.toFixed(1) + ' m';
+  $('v-lod3d').textContent = d3.toFixed(1) + ' m';
+  if (school) { school.lodDistance = d1; school.lod3 = three; school.lod3Distance = d3; }
+}
+$('o-lod').addEventListener('input', () => applyLod('lod2'));
+$('o-lod3d').addEventListener('input', () => applyLod('lod3'));
+$('o-lod3').addEventListener('change', () => applyLod('mode'));
 $('o-lodc').addEventListener('change', (e) => school && school.setLodColors(e.target.checked));
 $('o-pred').addEventListener('change', (e) => { whale.object.visible = e.target.checked && !!whale.model; });
 $('o-auto').addEventListener('change', (e) => { whale.autoLunge = e.target.checked; });
@@ -244,7 +263,7 @@ renderer.setAnimationLoop(() => {
     if (school) {
       const s = school.stats;
       $('i-stat').innerHTML = `<b>${fps.toFixed(0)}</b> fps · 模拟 <b>${s.simMs.toFixed(1)}</b> ms<br>` +
-        `LOD1 <b>${s.lod1}</b> 条 · LOD2 <b>${s.lod2}</b> 条 · <b>${(s.tris / 1000).toFixed(0)}k</b> 三角面<br>` +
+        `LOD1 <b>${s.lod1}</b> · LOD2 <b>${s.lod2}</b>` + (school.lod3 ? ` · LOD3 <b>${s.lod3}</b>` : '') + ` 条 · <b>${(s.tris / 1000).toFixed(0)}k</b> 三角面<br>` +
         `当前形态：<b>${STATE_ZH[school.currentState]}</b> · 惊慌度 <b>${(school.meanFear * 100).toFixed(0)}%</b>`;
       if (whale.model) {
         const d = whale.points[0].position.distanceTo(school.centroid);
