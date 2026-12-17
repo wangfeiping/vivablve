@@ -7,6 +7,9 @@
 //   scene.add(school.object);
 //   每帧：school.setPredators([{ position, velocity, radius }, ...]);  // 可选：鲸鱼、海豚等
 //         school.update(dt, camera);
+//   school.spawn(center, heading)       在 center 处重新放满 capacity 条鱼，朝 heading 游
+//   school.travelTo(point, speed)       整群以 speed（米/秒）快速游到 point，到了以后在那里巡游（point 成为新的中心）
+//   school.removeFish(i)                去掉第 i 条鱼（被吃掉）；count 是还活着的鱼数，最后一条鱼换到 i 的位置
 //
 // 运动形态（见 mode）：
 //   cruise  巡游：方向一致、间距约 0.5–1 个体长，整群跟着缓慢移动的目标点转向，像一条带子
@@ -69,7 +72,11 @@ function patchSwimMaterial(mat, len, zHead, tint) {
 // ------------------------------------------------------------ 群体
 export class SardineSchool {
   constructor(opts = {}) {
-    this.count = opts.count ?? 1000;
+    this.capacity = opts.count ?? 1000;                 // 最多的鱼数（实例缓冲区的大小）
+    this.count = this.capacity;                         // 还活着的鱼数（被吃掉的鱼从数组末尾移走）
+    this.heading = (opts.heading ?? new THREE.Vector3(1, 0, 0)).clone().normalize();
+    this.wander = opts.wander ?? 1;                     // 巡游路线（8 字形）的大小倍数
+    this.travel = null;                                 // { target, speed }：正在快速游向某处
     this.fishLength = opts.fishLength ?? 0.2;           // 真实沙丁鱼约 15–25 cm
     this.center = (opts.center ?? new THREE.Vector3(0, -6, 0)).clone();
     this.mode = opts.mode ?? 'auto';                    // 'auto' | 'cruise' | 'ball'
@@ -112,11 +119,11 @@ export class SardineSchool {
       g.translate(-c.x, -c.y, -c.z);
       g.scale(s, s, s);
       g.computeBoundingBox();
-      const swim = new THREE.InstancedBufferAttribute(new Float32Array(this.count * 4), 4);
+      const swim = new THREE.InstancedBufferAttribute(new Float32Array(this.capacity * 4), 4);
       swim.setUsage(THREE.DynamicDrawUsage);
       g.setAttribute('aSwim', swim);
       const mat = patchSwimMaterial(m.material.clone(), this.fishLength, g.boundingBox.max.z, tint);
-      const mesh = new THREE.InstancedMesh(g, mat, this.count);
+      const mesh = new THREE.InstancedMesh(g, mat, this.capacity);
       mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       mesh.frustumCulled = false;                       // 实例分布在整群范围内，自己不做整体剔除
       mesh.name = name;
@@ -140,9 +147,34 @@ export class SardineSchool {
   // 捕食者：[{ position: Vector3, velocity: Vector3, radius: 米 }]。鲸鱼可以传几段身体上的点。
   setPredators(list) { this.predators = list || []; }
 
+  // 在 center 处重新放满鱼，朝 heading 游；形态回到平静的巡游
+  spawn(center, heading) {
+    this.center.copy(center);
+    if (heading) this.heading.copy(heading).normalize();
+    this.count = this.capacity;
+    this.travel = null;
+    this.state = 'cruise'; this.calmTime = 999; this.time = 0;
+    this._target.copy(this.center); this._centroid.copy(this.center); this._ballCenter.copy(this.center);
+    this._initFish();
+  }
+
+  // 整群以 speed 米/秒游到 point（途中保持巡游的队形），到达后以 point 为中心巡游
+  travelTo(point, speed) {
+    this.center.copy(point);
+    this.travel = { target: point.clone(), speed };
+  }
+
+  // 去掉第 i 条鱼：最后一条活着的鱼搬到 i
+  removeFish(i) {
+    const j = --this.count;
+    if (i === j || j < 0) { this.count = Math.max(this.count, 0); return; }
+    for (const a of [this.pos, this.vel, this.acc, this.fwd]) { a[i * 3] = a[j * 3]; a[i * 3 + 1] = a[j * 3 + 1]; a[i * 3 + 2] = a[j * 3 + 2]; }
+    for (const a of [this.phase, this.amp, this.bend, this.roll, this.fear, this.fear2, this.startle, this.seed, this.lod]) a[i] = a[j];
+  }
+
   // ---------------------------------------------------------- 初始化
   _initFish() {
-    const n = this.count, L = this.fishLength;
+    const n = this.capacity, L = this.fishLength;
     this.pos = new Float32Array(n * 3);
     this.vel = new Float32Array(n * 3);
     this.acc = new Float32Array(n * 3);
@@ -157,13 +189,18 @@ export class SardineSchool {
     this.lod = new Uint8Array(n);
     this.fwd = new Float32Array(n * 3);                 // 上一帧的朝向，用于求转向角速度
     const r = 0.45 * Math.cbrt(n) * 0.7 * L * 1.6;      // 初始散布半径
+    // 沿 heading 拉长的椭球里随机散布，都朝 heading 游
+    const hd = this.heading, hh = Math.hypot(hd.x, hd.z) || 1, hx = hd.x / hh, hz = hd.z / hh;
     for (let i = 0; i < n; i++) {
       const a = Math.random() * TAU, b = Math.acos(2 * Math.random() - 1), rr = r * Math.cbrt(Math.random());
-      this.pos[i * 3] = this.center.x + rr * Math.sin(b) * Math.cos(a) * 1.6;
+      const along = rr * Math.sin(b) * Math.cos(a) * 1.6, side = rr * Math.sin(b) * Math.sin(a);
+      this.pos[i * 3] = this.center.x + along * hx - side * hz;
       this.pos[i * 3 + 1] = this.center.y + rr * Math.cos(b) * 0.6;
-      this.pos[i * 3 + 2] = this.center.z + rr * Math.sin(b) * Math.sin(a);
-      this.vel[i * 3] = 2 * L * (1 + 0.1 * Math.random());
-      this.fwd[i * 3] = 1;
+      this.pos[i * 3 + 2] = this.center.z + along * hz + side * hx;
+      const v0 = 2 * L * (1 + 0.1 * Math.random());
+      this.vel[i * 3] = hd.x * v0; this.vel[i * 3 + 1] = hd.y * v0; this.vel[i * 3 + 2] = hd.z * v0;
+      this.fwd[i * 3] = hd.x; this.fwd[i * 3 + 1] = hd.y; this.fwd[i * 3 + 2] = hd.z;
+      this.startle[i] = 0; this.fear[i] = 0; this.fear2[i] = 0; this.bend[i] = 0; this.roll[i] = 0; this.lod[i] = 0;
       this.phase[i] = Math.random() * TAU;
       this.amp[i] = 1;
       this.seed[i] = Math.random() * 1000;
@@ -204,6 +241,7 @@ export class SardineSchool {
   // ---------------------------------------------------------- 每帧
   update(dt, camera) {
     if (!this.meshes) return;
+    if (this.count <= 0) { for (const m of this.meshes) m.count = 0; this.stats.lod1 = this.stats.lod2 = this.stats.tris = 0; return; }
     const t0 = performance.now();
     dt = Math.min(dt, 0.1);
     // 每步不超过 1/45 秒；一帧最多 3 步（帧率太低时宁可模拟变慢，也不让计算越积越多）
@@ -223,15 +261,21 @@ export class SardineSchool {
     for (let i = 0; i < this.count; i++) { sx += this.pos[i * 3]; sy += this.pos[i * 3 + 1]; sz += this.pos[i * 3 + 2]; }
     this._centroid.set(sx / this.count, sy / this.count, sz / this.count);
     // 巡游目标：在中心附近沿一条缓慢的 8 字形路线移动，整群跟着转向
-    const w = 0.045, t = this.time;
-    this._target.set(c.x + 7 * Math.sin(w * t), c.y + 1.2 * Math.sin(w * 1.7 * t), c.z + 4 * Math.sin(2 * w * t));
+    const w = 0.045, t = this.time, k = this.wander;
+    this._target.set(c.x + 7 * k * Math.sin(w * t), c.y + 1.2 * k * Math.sin(w * 1.7 * t), c.z + 4 * k * Math.sin(2 * w * t));
+    // 快速游向某处：目标就是那里；重心到了 1.5 米以内就结束，开始巡游
+    if (this.travel) {
+      this._target.copy(this.travel.target);
+      if (this._centroid.distanceTo(this.travel.target) < 1.5) { this.travel = null; this.time = 0; }
+    }
     // 整群的前进方向：重心指向目标点（所有鱼朝同一个方向，而不是同一个点，鱼群不会被压成一团）
     this._mig.copy(this._target).sub(this._centroid);
     this._mig.y *= 0.5;
     if (this._mig.lengthSq() < 0.01) this._mig.set(1, 0, 0);
     this._mig.normalize();
     // 自动模式：受到攻击后结成鱼球，平静 18 秒后散开
-    if (this.mode === 'auto') {
+    if (this.travel) this.state = 'cruise';           // 赶路时保持队形
+    else if (this.mode === 'auto') {
       if (this.calmTime < 18) { if (this.state !== 'ball') { this.state = 'ball'; this._ballCenter.copy(this._centroid); } }
       else this.state = 'cruise';
     } else {
@@ -260,7 +304,8 @@ export class SardineSchool {
     const semiA = 1.8 * semiB, semiC = 0.55 * semiB;
     const mig = this._mig, cen = this._centroid;
     const mh = Math.hypot(mig.x, mig.z) || 1, mfx = mig.x / mh, mfz = mig.z / mh;
-    const cruiseV = 2 * L;
+    const travelV = this.travel ? this.travel.speed : 0;
+    const cruiseV = Math.max(2 * L, travelV);
     const preds = this.predators;
     const hs = new Int32Array(27);
     let attacked = false;
@@ -367,14 +412,14 @@ export class SardineSchool {
       if (py < bottom) ay += (bottom - py) * 4;
       // 远离中心太远时拉回
       const ox = px - this.center.x, oz = pz - this.center.z, od = Math.hypot(ox, oz);
-      if (od > 14) { ax -= ox / od * (od - 14) * 0.5; az -= oz / od * (od - 14) * 0.5; }
+      if (od > 14 && !travelV) { ax -= ox / od * (od - 14) * 0.5; az -= oz / od * (od - 14) * 0.5; }
       // 小幅随机游走，避免过于整齐
       const s = this.seed[i] + this.time * 0.7;
       const jit = (ball ? 1.4 : 0.35) * L * (1 + 2 * fear);
       ax += Math.sin(s * 1.3) * jit; ay += Math.sin(s * 0.9 + 1.7) * jit * 0.5; az += Math.cos(s * 1.1 + 0.3) * jit;
       // ---- 速度控制：巡游约 2 个体长/秒，鱼球约 3，惊慌时最高约 10
       const sp = Math.hypot(vx, vy, vz) + 1e-6;
-      const want = (ball ? Math.max(0.8 * L, ballSpeed) : 2 * L) * (1 + 0.1 * Math.sin(s)) + L * 8 * fear * fear;
+      const want = (ball ? Math.max(0.8 * L, ballSpeed) : cruiseV) * (1 + 0.1 * Math.sin(s)) + L * 8 * fear * fear;
       const kv = (want - sp) * 1.5;
       ax += vx / sp * kv; ay += vy / sp * kv; az += vz / sp * kv;
       A[i * 3] = ax; A[i * 3 + 1] = ay; A[i * 3 + 2] = az;
@@ -407,7 +452,7 @@ export class SardineSchool {
         }
       }
       const L = this.fishLength;
-      const vmax = L * (st > 0 ? 14 : 3.5 + 7 * this.fear[i]), vmin = L * 0.6;
+      const vmax = Math.max(L * (st > 0 ? 14 : 3.5 + 7 * this.fear[i]), travelV * 1.25), vmin = L * 0.6;
       ns = Math.hypot(vx, vy, vz) + 1e-6;
       const sc = ns > vmax ? vmax / ns : ns < vmin ? vmin / ns : 1;
       vx *= sc; vy *= sc; vz *= sc;
@@ -482,5 +527,5 @@ export class SardineSchool {
 
   get centroid() { return this._centroid; }
   get currentState() { return this.state; }
-  get meanFear() { let s = 0; for (let i = 0; i < this.count; i++) s += this.fear[i]; return s / this.count; }
+  get meanFear() { let s = 0; for (let i = 0; i < this.count; i++) s += this.fear[i]; return this.count ? s / this.count : 0; }
 }

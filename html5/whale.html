@@ -28,6 +28,9 @@
   #pad #track.on { box-shadow: inset 0 0 0 2px #5fb2e8; }
   #pad button:focus-visible { box-shadow: inset 0 0 0 2px #5fb2e8; }
   #pad svg { width: 30px; height: 20px; }
+  #hunt-info { position: fixed; right: 16px; bottom: 156px; font-size: 12px; text-align: right; pointer-events: none;
+    color: #dce6ee; text-shadow: 0 1px 2px rgba(0, 0, 0, .7); font-variant-numeric: tabular-nums; }
+  #hunt-info:empty { display: none; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -39,6 +42,13 @@
 <body>
 <canvas id="view"></canvas>
 <div id="pad">
+  <button style="grid-area: 1 / 1" id="hunt" title="沙丁鱼群：5000 条沙丁鱼从镜头后游来，鲸鱼来捕食；镜头跟踪鱼群（再按一次停止 / 恢复跟踪）" aria-label="放出沙丁鱼群 / 跟踪鱼群" aria-pressed="false">
+    <svg viewBox="0 0 32 20" aria-hidden="true"><g fill="currentColor">
+      <path transform="translate(2 1.5)" d="M0 2.5C2 .4 6 .3 9 2.2L12 .3 11 2.5 12 4.7 9 2.8C6 4.7 2 4.6 0 2.5Z"/>
+      <path transform="translate(17 6.5)" d="M0 2.5C2 .4 6 .3 9 2.2L12 .3 11 2.5 12 4.7 9 2.8C6 4.7 2 4.6 0 2.5Z"/>
+      <path transform="translate(5 13)" d="M0 2.5C2 .4 6 .3 9 2.2L12 .3 11 2.5 12 4.7 9 2.8C6 4.7 2 4.6 0 2.5Z"/>
+    </g></svg>
+  </button>
   <button style="grid-area: 1 / 3" id="track" title="自动跟踪鲸鱼（全身）" aria-label="自动跟踪鲸鱼" aria-pressed="false">
     <svg viewBox="0 0 32 20" aria-hidden="true"><path fill="currentColor" d="M4 4h16a2 2 0 0 1 2 2v2.2l6.4-3.6A1 1 0 0 1 30 5.5v9a1 1 0 0 1-1.6.9L22 11.8V14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/></svg>
   </button>
@@ -50,6 +60,7 @@
     <svg viewBox="0 0 32 20" aria-hidden="true"><path fill="currentColor" d="M2 11C2 7 7 5 13 5.5C19 6 23 8 26 9.5L29 6.5C29.6 6 30.4 6.4 30 7.2L28.4 10L30.6 12.6C31 13.3 30.2 13.8 29.6 13.3L26.6 11.2C23 13 18 14.6 12 14.4L10 17.6C9.6 18.2 8.8 18 8.9 17.3L9.6 14.2C5 13.8 2 13 2 11Z"/></svg>
   </button>
 </div>
+<div id="hunt-info" aria-live="polite"></div>
 <div id="loading"><div><div id="l-text">正在加载模型…</div><div class="bar"><div class="fill" id="l-fill"></div></div></div></div>
 
 <script type="module">
@@ -66,11 +77,15 @@
 // 所有量（位置、朝向、深度、摆尾幅度和频率、胸鳍）都是带连续切线的样条，周期首尾也连续，
 // 摆尾相位按频率积分得到，所以动作之间没有切换，只有连续的过渡。
 // 游弋时尾巴放直、上下对称摆动；转弯、上浮 / 下潜时尾部和胸鳍有各自的动作（见 poseWhale）。
+// 沙丁鱼按钮（左上）：5000 条沙丁鱼从镜头后游到镜头前，鲸鱼离开航线来捕食，每冲一次吃掉 2000 条，
+// 吃完后追上航线、平滑回到时间轴的动作（见“捕食沙丁鱼”一节）。鱼群到位后镜头自动跟踪鱼群（再按按钮停止），
+// 鱼群在时水下逐渐变亮，鱼群变小时逐渐恢复。
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OceanEnvironment } from './env/ocean.js';
 import { DEFAULT_HOUR } from './env/daylight.js';
+import { SardineSchool } from './school/sardine-school.js';
 
 const MODEL_URL = './models/humpback-whale-rigged.glb';
 const $ = (id) => document.getElementById(id);
@@ -329,8 +344,9 @@ function bodyState(c, out) {
   // 翻滚：跃身的翻身 + 转弯时向内侧倾斜
   out.bank = THREE.MathUtils.clamp(-2.3 * vs * _r.kappa, -0.35, 0.35) * (1 - w);
   out.roll = -TL.roll(c) * deg + out.bank;
-  out.vs = vs;
-  out.phase = phase; out.amp = amp; out.arch = TL.arch(c);
+  out.vs = vs; out.yawRate = vs * _r.kappa;
+  out.phase = phase; out.halfPhase = TL.halfPhase(c); out.amp = amp; out.arch = TL.arch(c);
+  out.flap = 0.12 * Math.sin(2 * Math.PI * 1.2 * c) * smooth(c, 2.2, 2.6) * (1 - smooth(c, 4.0, 4.4));
   out.fin = TL.fin(c); out.fold = TL.fold(c); out.w = w;
   // 跃身前的冲刺：胸鳍随尾鳍划水，频率是摆尾的一半（胸鳍相位 = 摆尾相位 / 2）：
   // 尾鳍完整摆一次，胸鳍抬起；再摆一次，胸鳍划下。c = 0 时胸鳍在最低处
@@ -344,6 +360,9 @@ let model, bones = [], byName = {}, spine = [], finParts = { L: [], R: [] }, fin
 let root, rootRestModel, rootParentInv, com3 = new THREE.Vector3();
 const headSamples = [];   // 头部的附加跟踪点 { bone, local }
 let trackList, trackPts, trackUpper, trackFins;
+const pouchMeshes = [];   // 有喉囊形变目标（pouch）的网格 [mesh, 下标]
+let mouthGeo = null;      // 吻端、下颌尖在各自骨骼里的位置（求口腔范围，见 mouthTriangle）
+let predPts = [];         // 给鱼群避让的身体点 { position, velocity, radius, idx, head }
 
 new GLTFLoader().load(MODEL_URL, (gltf) => {
   model = gltf.scene;
@@ -354,6 +373,8 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
       o.castShadow = o.receiveShadow = true;
       o.frustumCulled = false;
       for (const m of [].concat(o.material)) ocean.patchMaterial(m);
+      const k = o.morphTargetDictionary?.pouch;
+      if (k !== undefined) pouchMeshes.push([o, k]);
     }
     if (o.isBone && o.userData.group) {
       const u = o.userData;
@@ -389,6 +410,11 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
     sk.userData.aimLocal = sk.worldToLocal(S.clone().lerp(T, 0.5));     // 鲸鱼按钮的注视点：头部中心（头骨中段）
   }
   calibrate(gltf.animations.find((a) => a.name === 'breach'));
+  {
+    const sk = byName.skull, mL = byName.mandible_L, mR = byName.mandible_R;
+    const tailOf = (b) => new THREE.Vector3(...b.userData.tail).applyMatrix4(model.matrixWorld);
+    if (sk && mL && mR) mouthGeo = { snout: sk.worldToLocal(tailOf(sk)), tipL: mL.worldToLocal(tailOf(mL)), tipR: mR.worldToLocal(tailOf(mR)) };
+  }
 
   trackList = bones.filter((b) => b.userData.deform && (b.userData.group === 'skull' ||
     /^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) || /^(humerus|carpus)_|^digit[2345]_\d_/.test(b.name)));
@@ -396,8 +422,19 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
   trackUpper = trackList.map((b, i) => (b.userData.group === 'skull' || /^(C1|T\d+)$/.test(b.name) ? i : -1)).filter((i) => i >= 0)
     .concat(headSamples.map((h, k) => trackList.length + k));
   trackFins = trackList.map((b, i) => (/^(humerus|carpus)_|^digit/.test(b.name) ? i : -1)).filter((i) => i >= 0);
+  // 鱼群避让的点：头骨、头部中线、隔一节取一节椎骨（躯干半径 1.5 米，往尾部变细）、胸鳍根部和腕部
+  const vert = trackList.map((b, i) => (/^(C1|T\d+|L\d+|Ca\d+)$/.test(b.name) ? i : -1)).filter((i) => i >= 0);
+  const addPt = (idx, radius, head = false) => predPts.push({ position: new THREE.Vector3(), velocity: whaleVel, radius, idx, head });
+  trackList.forEach((b, i) => { if (b.userData.group === 'skull') addPt(i, 1.3, true); });
+  headSamples.forEach((h, k) => { if (k % 3 === 1) addPt(trackList.length + k, 1.0, true); });
+  vert.forEach((i, k) => {
+    if (k % 2) return;
+    const u = k / Math.max(1, vert.length - 1);
+    addPt(i, u < 0.5 ? 1.5 : THREE.MathUtils.lerp(1.5, 0.35, (u - 0.5) / 0.5));
+  });
+  trackList.forEach((b, i) => { if (/^(humerus|carpus)_/.test(b.name)) addPt(i, 0.5); });
 
-  poseWhale(nowCycle());
+  poseWhale(bodyState(nowCycle(), st));
   controls.target.copy(VIEW_TARGET);
   camera.position.copy(VIEW_TARGET).add(VIEW_OFFSET);
   controls.update();
@@ -484,8 +521,9 @@ function rot(bone, axis, angle) {
   bone.quaternion.premultiply(_q.setFromAxisAngle(_ax, angle));
 }
 const st = {}, _body = new THREE.Matrix4(), _s = new THREE.Vector3();
-function poseWhale(c) {
-  bodyState(c, st);
+const JAW_MAX = 60 * deg;   // 最大张嘴角度（与模型的口腔深度相配，见 school/whale-predator.js）
+const mouth = { jaw: 0, pouch: 0 };   // 张嘴 0–1、喉囊鼓起 0–1
+function poseWhale(st) {
   for (const b of bones) { b.quaternion.copy(b.userData.restQuat); b.position.copy(b.userData.restPos); }
   bodyMatrix(st.x, st.y, st.z, st.yaw, st.pitch, st.roll, _body);
   _m.copy(rootParentInv).multiply(_body).multiply(rootRestModel).decompose(root.position, root.quaternion, _s);
@@ -511,15 +549,13 @@ function poseWhale(c) {
   // 胸鳍：张开 + 空中拍动 + 游弋时随摆尾轻轻上下；弯曲分摊到腕骨和每节指骨
   //   转弯：外侧胸鳍抬起、伸展，内侧胸鳍放低；外侧前缘上仰、内侧前缘下压（像副翼，帮助向内侧倾斜）
   //   上浮 / 拉起：两侧前缘一起上仰；下潜 / 压下：一起下压（像升降舵）；机动时两侧都多张开一些
-  const c0 = st.c;
-  const flap = 0.12 * Math.sin(2 * Math.PI * 1.2 * c0) * smooth(c0, 2.2, 2.6) * (1 - smooth(c0, 4.0, 4.4));
-  const spread = st.fin + flap + st.finStroke + 0.08 * k1 * Math.sin(st.phase - 1.2) * (1 - st.finEnv);   // 划水时不叠加游弋的轻摆
+  const spread = st.fin + st.flap + st.finStroke + 0.08 * k1 * Math.sin(st.phase - 1.2) * (1 - st.finEnv);   // 划水时不叠加游弋的轻摆
   const pitchCmd = THREE.MathUtils.clamp(st.climb / (12 * deg) + st.bendV / 0.05, -1, 1);
   const effort = Math.max(Math.abs(st.turn), Math.abs(pitchCmd));
   // 转弯：外侧胸鳍（左转时右鳍、右转时左鳍）随摆尾划水，频率与摆尾相同、与尾鳍反相——
   //   尾鳍向下时胸鳍抬起，尾鳍向上时胸鳍划下（尾鳍高度 ≈ sin(phase - TAIL_LAG)，实测），幅度随转弯程度
   //   内侧胸鳍也划水，频率和幅度都是外侧的一半（用半频相位）
-  const finBeat = -Math.sin(st.phase - TAIL_LAG), finBeatHalf = -Math.sin(TL.halfPhase(st.c) - TAIL_LAG / 2);
+  const finBeat = -Math.sin(st.phase - TAIL_LAG), finBeatHalf = -Math.sin(st.halfPhase - TAIL_LAG / 2);
   for (const [s, sg] of [['L', 1], ['R', -1]]) {
     const outer = sg * st.turn;                      // 右转（turn > 0）时左鳍（L）在外侧
     const edgeUp = 0.3 * pitchCmd + 0.22 * outer;    // 前缘上仰的角度
@@ -529,6 +565,10 @@ function poseWhale(c) {
     rot(byName[`humerus_${s}`], AX_Z, sg * (spread + 0.22 * outer + 0.12 * effort + turnStroke));
     for (const b of finParts[s]) rot(b, AX_Z, sg * st.fold / 6);
   }
+  // 张嘴：两块下颌骨绕横轴向下转；喉囊用形变目标
+  const jawA = JAW_MAX * smooth(mouth.jaw, 0, 1);
+  if (jawA > 0) { rot(byName.mandible_L, AX_X, jawA); rot(byName.mandible_R, AX_X, jawA); }
+  for (const [m, k] of pouchMeshes) m.morphTargetInfluences[k] = mouth.pouch;
 }
 
 // ------------------------------------------------------------ 时间：UTC 0:00 起每 10 分钟一个周期
@@ -545,7 +585,7 @@ const PAN_DIRS = { up: [0, 1], down: [0, -1], left: [-1, 0], right: [1, 0] };
 for (const btn of document.querySelectorAll('#pad button[data-dir]')) {
   const [dx, dy] = PAN_DIRS[btn.dataset.dir];
   let held = false;
-  const start = (e) => { e.preventDefault(); if (held) return; held = true; setTrack(false); btn.classList.add('on'); pan.x += dx; pan.y += dy; };
+  const start = (e) => { e.preventDefault(); if (held) return; held = true; setTrack(false); setFollow(false); btn.classList.add('on'); pan.x += dx; pan.y += dy; };
   const stop = () => { if (!held) return; held = false; btn.classList.remove('on'); pan.x -= dx; pan.y -= dy; };
   btn.addEventListener('pointerdown', (e) => { btn.setPointerCapture(e.pointerId); start(e); });
   btn.addEventListener('pointerup', stop);
@@ -648,6 +688,7 @@ function placeCamera(head, dir, dist, under) {
 // 鲸鱼按钮：镜头立即对准鲸鱼（一次），之后镜头锁定在这个注视点上，不跟随
 $('aim').addEventListener('click', () => {
   if (!model || !byName.skull) return;
+  setFollow(false);
   const under = camera.position.y < 0;
   for (let i = 0; i < 2; i++) { const f = frameWhale(); placeCamera(f.head, f.dir, f.dist, under); }   // 第二次按调整后的方向重新取景
   if (track.on) track.dist = frame.dist;
@@ -669,9 +710,10 @@ function whaleTop() {
   return top;
 }
 // 跃身时间：从 SPLIT_START 起，到跃身后全身落回水面 SPLIT_DEPTH 米以下为止
-const isBreachTime = (c) => (c >= SPLIT_START && c < 3) || (c >= 3 && c < 40 && whaleTop() >= -SPLIT_DEPTH);
+const isBreachTime = (c) => hunt.k === 0 && ((c >= SPLIT_START && c < 3) || (c >= 3 && c < 40 && whaleTop() >= -SPLIT_DEPTH));
 function setTrack(on) {
   if (on && (!model || !byName.skull)) return;
+  if (on) setFollow(false);
   track.on = on;
   track.splitOn = false; track.k = 0; track.lastC = undefined;
   controls.enableZoom = !on;
@@ -739,6 +781,361 @@ function updateControls() {
   camera.lookAt(controls.target);
 }
 
+// ------------------------------------------------------------ 捕食沙丁鱼
+// 沙丁鱼按钮：5000 条沙丁鱼从镜头背后约 14 米处游过镜头旁，停在镜头前方约 10 米处巡游。
+// 鱼群到了以后鲸鱼被吸引过来：2 秒内从时间轴的动作平滑过渡到自由游动（跃身前后等跃身结束再离开航线），
+// 先绕到鱼群侧面（与按下按钮时的视线大致垂直），再张嘴冲过鱼群；口腔里（上颌、下颌和颞下颌关节围成的范围）的鱼被吞下，
+// 每冲一次吃掉 2000 条（嘴里不够 2000 条时，闭嘴那一刻再吞下离嘴最近的鱼补足）。
+// 鱼吃完以后鲸鱼去追航线上的自己（求拦截点：多少秒后航线上的位置刚好能以回程速度游到），
+// 追上、方向一致后 6 秒内平滑回到时间轴的动作。
+const SCHOOL_URL = './models/sardine-fish-lod.glb';
+const SCHOOL_N = 5000, BITE = 2000;
+const HUNT = {
+  cruise: 2.6, lunge: 4.5, ret: 3.6,      // 靠近、冲刺、回航线的速度（米/秒）
+  stage: 24,                              // 冲刺前在鱼群侧面多远处调头（米）
+  openDist: 12,                           // 冲刺时嘴离鱼群多近开始张嘴（米）
+  top: -3.5, bottom: -30,                 // 身体中心的深度范围
+  fadeIn: 2, fadeOut: 6,                  // 离开 / 回到时间轴的过渡时间（秒）
+};
+const HUNT_ZH = { load: '沙丁鱼加载中…', arrive: '鱼群游来', approach: '鲸鱼靠近鱼群', lunge: '鲸鱼冲向鱼群', pass: '吞下', return: '鲸鱼回到航线', rejoin: '鲸鱼回到航线' };
+const hunt = {
+  mode: 'off',          // off | load | arrive | approach | lunge | pass | return | rejoin
+  k: 0,                 // 自由游动的权重：0 = 时间轴的动作，1 = 自由游动
+  t: 0,                 // 当前阶段已过的秒数
+  axis: new THREE.Vector3(1, 0, 0),   // 鲸鱼横穿鱼群的方向（按下按钮时画面的水平方向）
+  side: 1, quota: 0, eaten: 0, closest: Infinity, finished: false,
+};
+const dyn = {           // 自由游动的状态
+  pos: new THREE.Vector3(), heading: new THREE.Vector3(0, 0, 1), turnRate: new THREE.Vector3(),
+  speed: 2, yawRate: 0, bendV: 0, climb: 0, phase: 0, half: 0, amp: 0.022, freq: 0.3,
+};
+const tl = {}, dst = {};                  // 时间轴的状态、自由游动的状态（与 bodyState 的字段相同）
+const whaleVel = new THREE.Vector3(), _prevCom = new THREE.Vector3();
+let school = null;
+
+function patchFish(mat) {                 // 鱼的游动着色器 + 海洋的水下吸收、焦散
+  const swim = mat.onBeforeCompile;
+  ocean.patchMaterial(mat);
+  const sea = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, r) => { swim(sh, r); sea(sh, r); };
+  mat.customProgramCacheKey = () => 'sardine-swim-ocean';
+}
+
+// 跟踪鱼群：按下沙丁鱼按钮时关闭鲸鱼跟踪；鱼群完全游到镜头前方后，镜头自动跟着鱼群平移（保持观看方向和距离，
+// 鼠标仍可绕鱼群旋转）。鱼群还在时再按沙丁鱼按钮关闭 / 打开跟踪；按方向键、鲸鱼按钮、摄像机按钮也会关闭。鱼吃完后自动结束
+const follow = { want: false, on: false };   // want：按钮按下（鱼群到了就跟踪）；on：正在跟踪
+function setFollow(want) {
+  follow.want = want;
+  if (!want) follow.on = false;
+  showHunt();
+}
+function updateFollow(dt) {
+  if (!school || school.count === 0 || hunt.mode === 'off') { if (follow.want) setFollow(false); return; }
+  if (follow.want && !follow.on && !school.travel) follow.on = true;     // 鱼群到位
+  if (!follow.on) return;
+  // 注视点平滑移到鱼群重心，相机一起平移（与 sardine-school.html 的“跟随鱼群”相同）
+  const d = _fol.copy(school.centroid).sub(controls.target).multiplyScalar(Math.min(1, dt * 1.5));
+  controls.target.add(d); camera.position.add(d);
+  if (camera.position.y > -0.6) { const dy = -0.6 - camera.position.y; camera.position.y += dy; controls.target.y += dy; }   // 留在水下
+}
+const _fol = new THREE.Vector3();
+
+// 补光：鱼群出现后逐渐变亮，亮度随鱼的数量（5000 条最亮），鱼群变小时逐渐恢复，吃完恢复正常
+let lightBoost = 0;
+function updateLight(dt) {
+  const want = school && hunt.mode !== 'off' && hunt.mode !== 'load' ? school.count / SCHOOL_N : 0;
+  lightBoost += (want - lightBoost) * Math.min(1, dt / 3);
+  if (Math.abs(want - lightBoost) < 1e-3) lightBoost = want;
+  // 浏览器缓存了旧版 env/ocean.js 时没有这个方法：跳过补光，不要让每帧报错、整个画面停止渲染
+  ocean.setUnderwaterBoost?.(lightBoost);
+}
+
+function showHunt() {
+  const on = follow.want;
+  $('hunt').classList.toggle('on', on);
+  $('hunt').setAttribute('aria-pressed', String(on));
+  $('hunt-info').textContent = on ? `${HUNT_ZH[hunt.mode]}${school && hunt.mode !== 'load' ? ` · 沙丁鱼 ${school.count} 条` : ''}` : '';
+}
+function setHuntMode(m) { hunt.mode = m; hunt.t = 0; showHunt(); }
+
+async function startHunt() {
+  if (!model) return;
+  // 捕食进行中：沙丁鱼按钮切换鱼群跟踪
+  if (hunt.mode !== 'off') { if (hunt.mode !== 'load' && school && school.count > 0) setFollow(!follow.want); return; }
+  setTrack(false);
+  if (!school) {
+    setHuntMode('load');
+    try {
+      const s = new SardineSchool({ count: SCHOOL_N, wander: 0.3 });
+      await s.load(SCHOOL_URL);
+      for (const m of s.meshes) patchFish(m.material);
+      scene.add(s.object);
+      school = s;
+    } catch (err) {
+      console.error(err);
+      setHuntMode('off');
+      $('hunt-info').textContent = '沙丁鱼模型加载失败';
+      return;
+    }
+  }
+  // 镜头在水上时降到水下 2.5 米（注视点一起降，视角不变），否则看不到水里的鱼
+  if (camera.position.y > -1 && !track.on) {
+    const dy = -2.5 - camera.position.y;
+    camera.position.y += dy; controls.target.y += dy;
+    controls.update();
+  }
+  // 起点在镜头背后 14 米、偏右 1.2 米、低一点，终点在镜头前方 10 米（顺着视线的高度），深度限制在 4–14 米
+  const fwd = camera.getWorldDirection(new THREE.Vector3());
+  const h = new THREE.Vector3(fwd.x, 0, fwd.z);
+  if (h.lengthSq() < 1e-6) h.set(0, 1, 0).applyQuaternion(camera.quaternion).setY(0);   // 正上 / 正下看时用画面的上方
+  if (h.lengthSq() < 1e-6) h.set(1, 0, 0);
+  h.normalize();
+  const right = new THREE.Vector3(-h.z, 0, h.x), cp = camera.position, clamp = THREE.MathUtils.clamp;
+  const end = cp.clone().addScaledVector(h, 10);
+  end.y = clamp(cp.y + fwd.y * 10, -12, -4);
+  const start = cp.clone().addScaledVector(h, -14).addScaledVector(right, 1.2);
+  start.y = clamp(cp.y - 0.6, -14, -4);
+  school.spawn(start, end.clone().sub(start));
+  school.travelTo(end, 1.6);
+  school.object.visible = true;
+  hunt.axis.copy(right);
+  follow.want = true; follow.on = false;
+  setHuntMode('arrive');
+}
+$('hunt').addEventListener('click', startHunt);
+
+// 从时间轴的状态 s 开始自由游动（位置、方向、速度、转向、摆尾相位都接上）
+function takeOver(s) {
+  dyn.pos.set(s.x, TL.z(s.c), s.z);
+  const cp = Math.cos(s.climb);
+  dyn.heading.set(Math.sin(s.yaw) * cp, Math.sin(s.climb), Math.cos(s.yaw) * cp).normalize();
+  dyn.speed = s.vs / Math.max(cp, 0.5);
+  dyn.yawRate = s.yawRate; dyn.turnRate.set(0, s.yawRate, 0);
+  dyn.bendV = s.bendV; dyn.climb = s.climb;
+  dyn.phase = s.phase; dyn.half = s.halfPhase; dyn.amp = s.amp; dyn.freq = TL.freq(s.c);
+}
+
+// 自由游动一步：朝 want 方向、以 wantSpeed 游，转向角速度不超过 maxTurn（14 米长的鲸鱼转不快）
+const _want = new THREE.Vector3(), _wDes = new THREE.Vector3(), _dw = new THREE.Vector3(), _ax3 = new THREE.Vector3();
+function stepDyn(dt, want, wantSpeed, maxTurn, accel = 0.6) {
+  const clamp = THREE.MathUtils.clamp;
+  if (want.lengthSq() < 1e-6) want.copy(dyn.heading);
+  want.normalize();
+  // 目标在身后：先朝目标那一侧水平转 90°（否则转轴可能落在水平面上，鲸鱼会翻跟头、一头扎向深处）
+  if (dyn.heading.dot(want) < -0.2) {
+    const hx = dyn.heading.x, hz = dyn.heading.z, hh = Math.hypot(hx, hz) || 1;
+    const side = Math.sign(want.x * hz - want.z * hx) || Math.sign(dyn.turnRate.y) || 1;
+    want.set(side * hz / hh, 0, -side * hx / hh);
+  }
+  // 俯仰不超过 ±25°；靠近深度上下限时只能平游，再往外就得往回
+  const sinMax = Math.sin(25 * deg), y = dyn.pos.y;
+  const hi = sinMax * clamp((HUNT.top - y) / 3, -1, 1), lo = -sinMax * clamp((y - HUNT.bottom) / 3, -1, 1);
+  const hl = Math.hypot(want.x, want.z);
+  if (hl < 1e-3) want.set(dyn.heading.x, 0, dyn.heading.z);
+  want.y = clamp(want.y, Math.min(lo, hi), Math.max(lo, hi));
+  want.normalize();
+  // 转向：角速度按偏差比例给出，再限制角速度和角加速度（与 school/whale-predator.js 相同，头部不会跳）
+  const prevYaw = Math.atan2(dyn.heading.x, dyn.heading.z), prevClimb = dyn.climb;
+  const ang = dyn.heading.angleTo(want);
+  _wDes.set(0, 0, 0);
+  if (ang > 1e-6) _wDes.crossVectors(dyn.heading, want).normalize().multiplyScalar(Math.min(maxTurn, ang * 1.2));
+  _dw.subVectors(_wDes, dyn.turnRate);
+  const maxDw = 0.4 * dt;
+  if (_dw.length() > maxDw) _dw.setLength(maxDw);
+  dyn.turnRate.add(_dw);
+  dyn.turnRate.addScaledVector(dyn.heading, -dyn.turnRate.dot(dyn.heading));
+  const w = dyn.turnRate.length();
+  if (w > 1e-9) dyn.heading.applyAxisAngle(_ax3.copy(dyn.turnRate).divideScalar(w), w * dt).normalize();
+  const yaw = Math.atan2(dyn.heading.x, dyn.heading.z);
+  let dy = yaw - prevYaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+  dyn.yawRate += (dy / dt - dyn.yawRate) * Math.min(1, dt * 2);
+  dyn.climb = Math.asin(clamp(dyn.heading.y, -1, 1));
+  dyn.bendV += ((dyn.climb - prevClimb) / dt / Math.max(dyn.speed, 0.5) - dyn.bendV) * Math.min(1, dt * 2);
+  // 速度、摆尾：游得越快摆得越快、越大（与时间轴游弋段的关系相同）
+  dyn.speed += clamp(wantSpeed - dyn.speed, -accel * dt, accel * dt);
+  dyn.pos.addScaledVector(dyn.heading, dyn.speed * dt);
+  const q = dyn.speed / TL.cruiseSpeed;
+  dyn.amp += (clamp(0.022 * q ** 1.5, 0.015, 0.05) - dyn.amp) * Math.min(1, dt * 0.8);
+  dyn.freq += (clamp(0.3 * Math.sqrt(q), 0.25, 0.8) - dyn.freq) * Math.min(1, dt * 0.8);
+  dyn.phase += 2 * Math.PI * dyn.freq * dt;
+  dyn.half += Math.PI * dyn.freq * dt;
+}
+
+// 自由游动的状态写成 bodyState 的字段（公式与 bodyState 游弋时相同）
+function dynState(c, out) {
+  const clamp = THREE.MathUtils.clamp, swimK = dyn.amp / 0.022, climb = dyn.climb;
+  const buoy = clamp(-climb / (8 * deg), -1, 1);
+  out.c = c; out.x = dyn.pos.x; out.z = dyn.pos.z; out.yaw = Math.atan2(dyn.heading.x, dyn.heading.z);
+  out.y = dyn.pos.y + 0.035 * swimK * Math.sin(dyn.phase - 1.0);
+  out.pitch = climb + 0.7 * swimK * Math.cos(dyn.phase - 1.0) * deg;
+  out.bank = clamp(-2.3 * dyn.yawRate, -0.35, 0.35);
+  out.roll = out.bank;
+  out.turn = clamp(-dyn.yawRate / Math.max(dyn.speed, 0.5) * 14, -1, 1);
+  out.bendV = dyn.bendV; out.climb = climb; out.strokeK = buoy > 0 ? 1 + 0.3 * buoy : 1 + 0.4 * buoy;
+  out.vs = dyn.speed; out.yawRate = dyn.yawRate;
+  out.phase = dyn.phase; out.halfPhase = dyn.half; out.amp = dyn.amp;
+  out.arch = 0; out.fin = -0.1; out.fold = 0; out.w = 0; out.finEnv = 0; out.finStroke = 0; out.flap = 0;
+  return out;
+}
+
+// 两个状态按 k 混合（角度取最近的一边）
+const ANGLES = new Set(['yaw', 'roll', 'phase', 'halfPhase']);
+function blendState(a, b, k, out) {
+  for (const key in a) {
+    const x = a[key], y = b[key];
+    if (typeof x !== 'number' || typeof y !== 'number') { out[key] = x; continue; }
+    if (key === 'c') out.c = x;
+    else if (ANGLES.has(key)) { const d = Math.atan2(Math.sin(y - x), Math.cos(y - x)); out[key] = x + d * k; }
+    else out[key] = x + (y - x) * k;
+  }
+  return out;
+}
+
+// 口腔：颞下颌关节中点 J、吻端 U、两侧下颌尖的中点 D 围成的三角形，左右各宽 halfW
+const mouthTri = { J: new THREE.Vector3(), U: new THREE.Vector3(), D: new THREE.Vector3(), G: new THREE.Vector3(), halfW: 1 };
+const _mA = new THREE.Vector3(), _mB = new THREE.Vector3();
+function mouthTriangle() {
+  const sk = byName.skull, mL = byName.mandible_L, mR = byName.mandible_R, m = mouthTri;
+  m.U.copy(mouthGeo.snout).applyMatrix4(sk.matrixWorld);
+  mL.getWorldPosition(_mA); mR.getWorldPosition(_mB);
+  m.J.addVectors(_mA, _mB).multiplyScalar(0.5);
+  m.halfW = _mA.distanceTo(_mB) / 2 + 0.3;
+  _mA.copy(mouthGeo.tipL).applyMatrix4(mL.matrixWorld); _mB.copy(mouthGeo.tipR).applyMatrix4(mR.matrixWorld);
+  m.D.addVectors(_mA, _mB).multiplyScalar(0.5);
+  m.G.copy(m.J).add(m.U).add(m.D).divideScalar(3);
+  return m;
+}
+// 吞鱼：口腔里的鱼（离关节一侧略深一点，鱼在嘴唇处消失不明显）被吃掉，最多吃到本次的定额
+const _e0 = new THREE.Vector3(), _e1 = new THREE.Vector3(), _n = new THREE.Vector3();
+function engulf() {
+  const m = mouthTriangle(), P = school.pos;
+  _e0.subVectors(m.U, m.J); _e1.subVectors(m.D, m.J); _n.crossVectors(_e0, _e1);
+  const nl = _n.length();
+  if (nl < 0.5) return;                    // 嘴还没张开
+  _n.divideScalar(nl);
+  const d00 = _e0.dot(_e0), d01 = _e0.dot(_e1), d11 = _e1.dot(_e1), den = d00 * d11 - d01 * d01;
+  for (let i = school.count - 1; i >= 0 && hunt.eaten < hunt.quota; i--) {
+    const px = P[i * 3] - m.J.x, py = P[i * 3 + 1] - m.J.y, pz = P[i * 3 + 2] - m.J.z;
+    if (Math.abs(px * _n.x + py * _n.y + pz * _n.z) > m.halfW) continue;
+    const d20 = px * _e0.x + py * _e0.y + pz * _e0.z, d21 = px * _e1.x + py * _e1.y + pz * _e1.z;
+    const v = (d11 * d20 - d01 * d21) / den, w = (d00 * d21 - d01 * d20) / den;
+    if (v < -0.02 || w < -0.02 || v + w > 0.92) continue;
+    school.removeFish(i);
+    hunt.eaten++;
+  }
+}
+// 闭嘴时还没吃够定额：吞下离口腔中心最近的鱼补足
+function finishBite() {
+  const need = Math.min(hunt.quota - hunt.eaten, school.count);
+  if (need <= 0) return;
+  const G = mouthTriangle().G, P = school.pos, n = school.count, d = new Float32Array(n), idx = new Uint32Array(n);
+  for (let i = 0; i < n; i++) { idx[i] = i; d[i] = (P[i * 3] - G.x) ** 2 + (P[i * 3 + 1] - G.y) ** 2 + (P[i * 3 + 2] - G.z) ** 2; }
+  idx.sort((a, b) => d[a] - d[b]);
+  const pick = Array.from(idx.subarray(0, need)).sort((a, b) => b - a);   // 从大到小删，删掉的位置不会再被搬动
+  for (const i of pick) school.removeFish(i);
+  hunt.eaten += need;
+}
+
+// 时间轴上周期时间 c 的位置（重心）和前进方向
+const _rp = {};
+function routePos(c, out) {
+  c = wrapC(c);
+  ROUTE.at(TL.s(c), _rp);
+  return out.set(_rp.x, TL.z(c), _rp.z);
+}
+const _tp = new THREE.Vector3(), _tq = new THREE.Vector3(), _stage = new THREE.Vector3();
+// 拦截点：最早 T 秒后（2–150 秒）航线上的位置，能以回航速度在 T 秒内游到
+function interceptTime(c) {
+  for (let T = 2; T <= 150; T += 1) if (routePos(c + T, _tp).distanceTo(dyn.pos) <= HUNT.ret * T) return T;
+  return 150;
+}
+const breachFree = (c, span) => { for (let t = 0; t <= span; t += 2) if (breachWeight(wrapC(c + t)) > 0) return false; return true; };
+
+function updateHunt(dt, c) {
+  // 张嘴和喉囊：冲刺时嘴离鱼群近于 openDist 就张嘴（约 1.2 秒张满），穿过后 1 秒闭嘴（约 2 秒）；
+  // 嘴张开一半以上喉囊开始鼓，闭上后约 12 秒慢慢瘪下去
+  let jawT = 0;
+  if (hunt.mode === 'lunge' && hunt.mouthD < HUNT.openDist) jawT = 1;
+  if (hunt.mode === 'pass' && hunt.t < 1) jawT = 1;
+  const jr = jawT > mouth.jaw ? dt / 1.2 : dt / 2.0;
+  mouth.jaw += THREE.MathUtils.clamp(jawT - mouth.jaw, -jr, jr);
+  if (mouth.jaw > 0.5) mouth.pouch = Math.min(1, mouth.pouch + dt / 1.5);
+  else if (mouth.jaw < 0.05) mouth.pouch = Math.max(0, mouth.pouch - dt / 12);
+  if (hunt.mode === 'off' || hunt.mode === 'load' || dt <= 0) return;
+  hunt.t += dt;
+  const target = school.centroid;
+  const snout = mouthGeo ? mouthTriangle().U : dyn.pos;
+  switch (hunt.mode) {
+    case 'arrive':
+      // 鱼群到了、鲸鱼不在跃身前后：离开航线
+      if (!school.travel && tl.w === 0 && breachFree(c, HUNT.fadeIn + 2)) {
+        takeOver(tl);
+        hunt.side = Math.sign(_tp.subVectors(dyn.pos, target).dot(hunt.axis)) || 1;
+        setHuntMode('approach');
+      }
+      break;
+    case 'approach': {
+      // 绕到鱼群侧面 stage 米处（略低于鱼群），到了就调头冲
+      _stage.copy(target).addScaledVector(hunt.axis, hunt.side * HUNT.stage);
+      _stage.y = Math.max(target.y - 1.5, HUNT.bottom + 2);
+      stepDyn(dt, _want.subVectors(_stage, dyn.pos), HUNT.cruise, 0.25);
+      if (dyn.pos.distanceTo(_stage) < 7 || hunt.t > 45) {
+        setHuntMode('lunge');
+        hunt.closest = Infinity; hunt.quota = Math.min(BITE, school.count); hunt.eaten = 0; hunt.finished = false;
+      }
+      break;
+    }
+    case 'lunge': {
+      // 从身体中心瞄准（嘴在转动中心前方约 7 米，从嘴瞄会来回过冲）；瞄准点按口腔中心相对身体轴线的偏移上移，
+      // 让张开的嘴（而不是吻端）正对鱼群中心
+      _want.subVectors(target, dyn.pos);
+      if (mouthGeo) {
+        _tq.subVectors(mouthTri.G, _prevCom);
+        _tq.addScaledVector(dyn.heading, -_tq.dot(dyn.heading));
+        _want.sub(_tq);
+      }
+      stepDyn(dt, _want, HUNT.lunge, 0.5, 1.0);
+      hunt.mouthD = snout.distanceTo(target);
+      hunt.closest = Math.min(hunt.closest, hunt.mouthD);
+      if ((hunt.closest < 4 && hunt.mouthD > hunt.closest + 1) || hunt.t > 30) setHuntMode('pass');
+      break;
+    }
+    case 'pass':
+      // 穿过鱼群后保持方向游一段；闭嘴时吃够定额，6 秒后再绕回来或回航线
+      stepDyn(dt, _want.copy(dyn.heading), (HUNT.lunge + HUNT.cruise) / 2, 0.25);
+      if (hunt.t >= 1 && !hunt.finished) { finishBite(); hunt.finished = true; }
+      if (hunt.t > 6) {
+        if (school.count > 0) {
+          hunt.side = Math.sign(_tp.subVectors(dyn.pos, target).dot(hunt.axis)) || -hunt.side;
+          setHuntMode('approach');
+        } else setHuntMode('return');
+      }
+      break;
+    case 'return':
+    case 'rejoin': {
+      // 追航线上的自己：瞄准拦截点，速度按剩下的距离和时间定
+      const T = interceptTime(c);
+      routePos(c + T, _tp);
+      const dist = _tp.distanceTo(dyn.pos);
+      stepDyn(dt, _want.subVectors(_tp, dyn.pos), THREE.MathUtils.clamp(dist / T, 1.5, HUNT.ret), 0.3);
+      if (hunt.mode === 'return') {
+        const near = routePos(c, _tq).distanceTo(dyn.pos) < 3;
+        const cp = Math.cos(tl.climb);
+        _tq.set(Math.sin(tl.yaw) * cp, Math.sin(tl.climb), Math.cos(tl.yaw) * cp);
+        const aligned = dyn.heading.angleTo(_tq) < 25 * deg;
+        if ((near && aligned && breachFree(c, HUNT.fadeOut + 2)) || (hunt.t > 240 && breachFree(c, HUNT.fadeOut + 2))) setHuntMode('rejoin');
+      }
+      break;
+    }
+  }
+  if (['approach', 'lunge', 'pass'].includes(hunt.mode) && mouth.jaw > 0.35 && hunt.eaten < hunt.quota && mouthGeo) engulf();
+  // 自由游动的权重：离开航线时 fadeIn 秒内升到 1，回航线时 fadeOut 秒内降到 0
+  if (hunt.mode === 'rejoin') {
+    hunt.k = Math.max(0, hunt.k - dt / HUNT.fadeOut);
+    if (hunt.k === 0) setHuntMode('off');
+  } else if (hunt.mode !== 'arrive') hunt.k = Math.min(1, hunt.k + dt / HUNT.fadeIn);
+}
+
 // ------------------------------------------------------------ 每帧
 const clock = new THREE.Clock();
 let lastWall = performance.now();
@@ -747,8 +1144,17 @@ renderer.setAnimationLoop(() => {
   lastWall = wall;
   const dt = Math.min(clock.getDelta(), 0.1);
   if (model) {
-    poseWhale(nowCycle());
+    // 时间轴的动作；捕食时与自由游动按权重混合
+    bodyState(nowCycle(), tl);
+    // 自由游动按墙钟时间走（与时间轴一致），帧率低时也追得上航线；页面停在后台过就不算那一段
+    if (school) updateHunt(gap > 1 ? 0 : Math.min(gap, 0.25), tl.c);
+    if (hunt.k > 0) blendState(tl, dynState(tl.c, dst), smooth(hunt.k, 0, 1), st);
+    else Object.assign(st, tl);
+    poseWhale(st);
     model.updateMatrixWorld(true);
+    if (gap < 0.25 && gap > 0) whaleVel.set(st.x - _prevCom.x, st.y - _prevCom.y, st.z - _prevCom.z).divideScalar(gap);
+    else whaleVel.set(0, 0, 0);
+    _prevCom.set(st.x, st.y, st.z);
     // 页面在后台停过（时间跳了一大段）：不要把瞬移当成出入水
     if (gap > 0.25) ocean.resetTracking();
     trackList.forEach((b, i) => b.getWorldPosition(trackPts[i]));
@@ -757,16 +1163,26 @@ renderer.setAnimationLoop(() => {
     // 阴影相机跟着鲸鱼
     sun.target.position.set(st.x, 0, st.z);
     sun.position.copy(ocean.state.keyDir).multiplyScalar(60).add(sun.target.position);
+    // 鱼群：躲避鲸鱼（张嘴时头部的点不算，鱼才会进到嘴里）
+    if (school && school.count > 0) {
+      for (const p of predPts) p.position.copy(trackPts[p.idx]);
+      school.setPredators(mouth.jaw > 0.3 ? predPts.filter((p) => !p.head) : predPts);
+      school.update(dt, camera);
+    } else if (school) school.update(dt, camera);
+    if (school && hunt.mode !== 'off' && school.count !== hunt.shown) { hunt.shown = school.count; showHunt(); }
   }
   ocean.update(dt);
   updatePan(dt);
   updateTrack(dt);
+  updateFollow(dt);
+  updateLight(dt);
   updateControls();
   ocean.render();
 });
 
 // 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
-window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE };
+window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE,
+  hunt, dyn, mouth, startHunt, get school() { return school; } };
 </script>
 </body>
 </html>

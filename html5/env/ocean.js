@@ -9,6 +9,7 @@
 //   每帧：ocean.track(points, dt)（可选，传入身体上的跟踪点，用于出入水浪花和身上流水）
 //         ocean.update(dt)
 //         ocean.render()            // 代替 renderer.render(scene, camera)
+//   水下补光：ocean.setUnderwaterBoost(k)（0 = 正常，1 = 最亮：阳光、环境光、曝光一起加强），只影响水下
 //   一天中的时刻：ocean.setTimeOfDay(hour)（0–24，当地太阳时），太阳、月亮、天空、海面、水下随之变化，见 env/daylight.js
 //
 // 半水半空镜头：相机贴近海面时，分别渲染水上和水下两张画面，再按“镜头前的防水罩”
@@ -551,14 +552,19 @@ export class OceanEnvironment {
       st.desat, g.r, g.g, g.b, st.sunDir.x * g.r, st.sunDir.z * g.r];
   }
 
-  // ---------------------------------------------------------------- 鲸鱼皮肤：水下吸收 + 焦散
+  // ---------------------------------------------------------------- 鲸鱼皮肤：水下吸收 + 焦散（也用于实例化的鱼）
   patchMaterial(material) {
     const U = this.uniforms;
     material.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, U);
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vOceanWorld;')
-        .replace('#include <project_vertex>', '#include <project_vertex>\nvOceanWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+        .replace('#include <project_vertex>', `#include <project_vertex>
+          #ifdef USE_INSTANCING
+            vOceanWorld = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+          #else
+            vOceanWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          #endif`);
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', `#include <common>
           varying vec3 vOceanWorld;
@@ -710,6 +716,14 @@ export class OceanEnvironment {
     }
   }
 
+  // 水下补光 k（0–1）：阳光 ×2.2、环境光 ×2.5、曝光 ×1.35
+  setUnderwaterBoost(k) {
+    k = THREE.MathUtils.clamp(k, 0, 1);
+    if (Math.abs(k - (this.uwBoost ?? 0)) < 1e-4) return;
+    this.uwBoost = k;
+    if (this.enabled) { this._medium = null; this._setMedium(this.camera.position.y < 0); }
+  }
+
   // 切换“水上 / 水下”的渲染状态（雾、背景、曝光、光照、可见物体）
   _setMedium(under) {
     if (this._medium === under) return;
@@ -721,10 +735,12 @@ export class OceanEnvironment {
     this.scene.fog = under ? this.fogBelow : this.fogAbove;
     this.scene.background = under ? this.uwFog.color : this.haze;
     // 天黑后曝光放大（相机/人眼的适应），见 daylight.js
-    this.renderer.toneMappingExposure = (under ? EXPOSURE_BELOW : EXPOSURE_ABOVE) * st.adapt;
-    // 水下：环境光变弱变蓝，阳光被水吸收
-    this.scene.environmentIntensity = under ? 0.45 : ENV_ABOVE;
-    this.sun.intensity = (under ? 1.8 : 4.0) * st.keyI;
+    const b = this.uwBoost ?? 0, expK = 1 + 0.35 * b;
+    this.renderer.toneMappingExposure = (under ? EXPOSURE_BELOW * expK : EXPOSURE_ABOVE) * st.adapt;
+    if (this.compositeMat) this.compositeMat.uniforms.uBelowGain.value = EXPOSURE_BELOW * expK / EXPOSURE_ABOVE;
+    // 水下：环境光变弱变蓝，阳光被水吸收（补光时加强）
+    this.scene.environmentIntensity = under ? 0.45 * (1 + 1.5 * b) : ENV_ABOVE;
+    this.sun.intensity = (under ? 1.8 * (1 + 1.2 * b) : 4.0) * st.keyI;
     this.sun.color.copy(st.keyColor);
     if (under) this.sun.color.multiply(UW_SUN).multiply(this._invDay ??= new THREE.Color(1 / DAY_SUN.r, 1 / DAY_SUN.g, 1 / DAY_SUN.b));
   }
