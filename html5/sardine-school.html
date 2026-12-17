@@ -235,6 +235,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   controls.update();
+  whale.pushOut(camera.position, 0.5);                       // 鲸鱼穿过镜头时把镜头推到体外，不进模型内部
   if (camera.position.y > -0.4) camera.position.y = -0.4;    // 镜头始终留在水下
   renderer.render(scene, camera);
   fpsN++; fpsT += raw;
