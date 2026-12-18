@@ -33,15 +33,17 @@ class WallpaperModule(private val system: WallpaperSystem, private val activity:
     override suspend fun call(method: String, params: JSONObject): Any? {
         val config = system.config
         return when (method) {
-            "config" -> mapOf("scene" to config.scene, "mode" to config.mode.id)
+            "config" -> config.toMap()
             "status" -> mapOf(
-                "config" to mapOf("scene" to config.scene, "mode" to config.mode.id),
+                "config" to config.toMap(),
                 "clip" to system.clip?.let { mapOf("seconds" to it.seconds, "width" to it.width, "height" to it.height) },
                 "installed" to system.installed, "hd" to system.hd,
             )
             "configure" -> {
                 val mode = WallpaperConfig.Mode.entries.find { it.id == params.optString("mode") } ?: config.mode
-                system.config = WallpaperConfig(params.optString("scene").ifEmpty { config.scene }, mode)
+                val breachTime = if (params.has("breachTime")) params.getInt("breachTime") else config.breachTime
+                require(breachTime in 0 until WallpaperConfig.MINUTES_PER_DAY) { "跃身时刻应在 0:00–23:59 之间" }
+                system.config = WallpaperConfig(params.optString("scene").ifEmpty { config.scene }, mode, breachTime)
                 null
             }
             "record" -> record(params.optInt("seconds", 15).coerceIn(3, 60))

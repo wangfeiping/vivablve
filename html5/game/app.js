@@ -32,6 +32,13 @@ setInterval(() => {
   if (whale.stage.ready && !whale.track.on && !whale.follow.want && ['off', 'return', 'rejoin'].includes(whale.hunt.mode)) whale.setTrack(true);
 }, 1000);
 
+// 每天按原样跃身的本地时刻（壁纸设置里的 breachTime，分钟）；浏览器里没有这项设置时用网址参数或默认的 6:00
+function applyBreachTime(config) {
+  if (Number.isInteger(config?.breachTime)) whale.setBreachTime(config.breachTime);
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+const timeText = (min) => `${pad2(Math.floor(min / 60))}:${pad2(min % 60)}`;
+
 const canHunt = () => whale.hunt.mode === 'off' || (whale.school?.count === 0 && whale.hunt.mode !== 'load');
 
 // 点按（不是拖动）画面：fn(x, y)
@@ -59,6 +66,7 @@ async function startWallpaper() {
   const apply = async () => {
     const [config, saved, perks] = await Promise.all([call('wallpaper.config'), call('game.load'), call('commerce.perks')]);
     applyScene(config.scene, perks);
+    applyBreachTime(config);
     whale.setBodyScale(F.sizeOf(F.activeWhale(F.restore(saved, Date.now()))));
   };
   await Promise.all([ready, apply()]);
@@ -108,7 +116,9 @@ async function startGame() {
   const stylesheet = h('link', { rel: 'stylesheet', href: './game/app.css' });
   const styled = new Promise((res) => { stylesheet.onload = stylesheet.onerror = res; });
   document.head.append(stylesheet);
-  const [saved, p] = await Promise.all([call('game.load'), call('commerce.perks'), styled]);
+  const [saved, p, wp] = await Promise.all([call('game.load'), call('commerce.perks'), call('wallpaper.config').catch(() => null), styled]);
+  applyBreachTime(wp);
+  on('wallpaper.changed', () => call('wallpaper.config').then(applyBreachTime, () => {}));
   perks = p ?? {};
   farm = F.advance(F.restore(saved, now()), now(), perks);
 
@@ -257,6 +267,16 @@ async function startGame() {
       h('h3', {}, '画面'), sceneButtons(F.allowedScene(s.config.scene, perks).id, (scene) => configure({ scene })),
       h('h3', {}, '播放方式'), h('div', { class: 'chips' }, mode('live', '实时渲染'), mode('video', '录制的视频')),
       h('p', {}, s.config.mode === 'live' ? '可以拖动转镜头，双击放出鱼群；较耗电，省电模式下自动降低帧率。' : '循环播放录好的视频，省电，但不能互动。'),
+      h('h3', {}, '完整跃身'),
+      row('每天的时刻', '鲸鱼每 10 分钟跃身一次，每次高度、角度不同；每天这个时刻（手机时间）跳得最高最完整。游戏里也一样。',
+        h('label', { class: 'time' }, h('input', { type: 'time', value: timeText(s.config.breachTime ?? whale.breachTime),
+          'aria-label': '完整跃身的时刻', onchange: run(async (e) => {
+            const [hh, mm] = e.target.value.split(':').map(Number);
+            if (!Number.isInteger(hh) || !Number.isInteger(mm)) return;
+            await call('wallpaper.configure', { breachTime: hh * 60 + mm });
+            whale.setBreachTime(hh * 60 + mm);
+            toast(`每天 ${timeText(hh * 60 + mm)} 完整跃身`);
+          }) }))),
       row('录制视频', s.clip ? `已有 ${s.clip.seconds} 秒，${s.clip.width}×${s.clip.height}` : `${RECORD_SECONDS} 秒，${s.hd ? '高清' : '标清（会员可录高清）'}`,
         h('button', { onclick: run(record) }, s.clip ? '重录' : '录制'),
         s.clip && h('button', { onclick: run(async () => { await call('wallpaper.export'); toast('已保存到相册的 Movies/Whale'); }) }, '导出')),

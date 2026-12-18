@@ -61,3 +61,5 @@ body { user-select: none; -webkit-user-select: none; }
 .ripple { position: fixed; width: 20px; height: 20px; margin: -10px; border-radius: 50%; border: 2px solid rgba(220, 240, 255, .9); pointer-events: none; animation: ripple .8s ease-out forwards; }
 @keyframes ripple { to { transform: scale(5); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .ripple { animation-duration: .01s; } .track i { transition: none; } }
+.time input { padding: 8px 10px; border: 0; border-radius: 10px; background: rgba(220, 230, 238, .1); color: inherit; font: inherit;
+  font-variant-numeric: tabular-nums; color-scheme: dark; }

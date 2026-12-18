@@ -96,7 +96,8 @@
 //   周期时间 c（秒），c = 0 是整 10 分（UTC），跃身动作从这一刻开始
 //   c = -40 … -20  在 8 字形航线上转进直道，开始下潜
 //   c = -20 …  0   下潜到约 11 米，拉起，加速上冲（摆尾加快、加大，胸鳍以摆尾一半的频率划水）
-//   c =   0 …  8   跃身出海（与 tools/whale_actions.py 的 breach 相同的关键帧）
+//   c =   0 …  8   跃身出海（与 tools/whale_actions.py 的 breach 相同的关键帧）；
+//                  每次的出水高度和仰角不同，只有本地时间每天 6:00 那一次按原样（见“每次跃身的高度和仰角”）
 //   c =   5 …  8   落水后继续高频大幅摆尾稳住身体，翻回正面
 //   c =   8 … 30   减速，恢复游弋
 //   其余时间       海面下 3.5–12.5 米普通游弋（缓慢地上浮、下潜），沿一条闭合的 8 字形航线
@@ -125,6 +126,7 @@ const smooth = THREE.MathUtils.smoothstep;
 // 网址参数（都可省略，省略时就是普通网页）：
 //   stage=game | wallpaper   由 game/app.js 接管界面：养殖游戏，或只有画面的壁纸 / 屏保 / 录制
 //   dpr=1.5  fps=30  fish=1500   手机上减轻负担：渲染像素比上限、帧率上限、每群沙丁鱼的条数
+//   breach=6:00               每天按原样跃身的本地时刻（应用里由壁纸设置给出，见 whale.setBreachTime）
 const query = new URLSearchParams(location.search);
 const queryNum = (key, def, lo, hi) => { const v = parseFloat(query.get(key)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def; };
 const stage = { name: ['game', 'wallpaper'].includes(query.get('stage')) ? query.get('stage') : null,
@@ -383,6 +385,75 @@ const pathPitch = (c) => Math.atan2(TL.z(c + 0.05) - TL.z(c - 0.05), TL.s(c + 0.
 // 跃身前后全力冲刺的时段（此时不按上浮/下潜调整摆尾力度）
 const burst = (c) => smooth(c, -10, -7) * (1 - smooth(c, 10, 14));
 
+// ------------------------------------------------------------ 每次跃身的高度和仰角
+// 本地时间（手机的时区）每天 6:00 那一次按原样跃身：最高点时身体与海面约 76°，吻端升到最高。
+// 这个时刻可以设置（网址参数 breach=H:MM，或 whale.setBreachTime(分钟)；应用里在壁纸设置中）。
+// 设置的时刻不是整 10 分时（或时区不是整 10 分，如 UTC+5:45）取它以后的第一次。其余每次由跃身的 UTC 时刻得到两个
+// 随机数（同一次跃身在各处都一样）：
+//   出水仰角  30°–150°（90° 竖直，超过 90° 越过竖直向后仰）
+//   出水高度  吻端的最高点，在“胸鳍最高处刚到海面”和原样跃身吻端高度的 60% 之间
+// 做法：跃身那几秒在关键帧的俯仰上叠加 dA·pitchBump(c)、在深度上减去 D·liftBump(c)（升得低一些，节奏不变），
+// 两个凸包在跃身前后都是 0，所以和前后的游弋照样连续。D 由二分法按高度反解。
+const BREACH_PITCH = 76;                                                   // 原样跃身的最大俯仰（c = 2.6）
+let breachTime = (() => {                                                  // 按原样跃身的本地时刻（0 点起的分钟数）
+  const m = /^(\d{1,2}):(\d{2})$/.exec(query.get('breach') ?? '');
+  return m && +m[1] < 24 && +m[2] < 60 ? +m[1] * 60 + +m[2] : 6 * 60;
+})();
+const liftBump = (c) => smooth(c, 0, 2.2) * (1 - smooth(c, 3.6, 5.2));
+const pitchBump = (c) => smooth(c, 0.2, 2.4) * (1 - smooth(c, 3.2, 4.9));
+let breachPts = null;                                                      // 静止姿势里吻端、胸鳍各关节的位置（模型加载后设置）
+const _bm = new THREE.Matrix4(), _bv = new THREE.Vector3();
+// 跃身中吻端、胸鳍的最高高度（海面以上，米）
+function breachHeights(D, dA) {
+  let snout = -Infinity, fin = -Infinity;
+  for (let c = 1.2; c <= 4.8; c += 0.05) {                                // 出水的那几秒
+    bodyMatrix(0, TL.z(c) - D * liftBump(c), 0, 0, (TL.pitchKey(c) + dA * pitchBump(c)) * deg, -TL.roll(c) * deg, _bm, bodyScale);
+    snout = Math.max(snout, _bv.copy(breachPts.snout).applyMatrix4(_bm).y);
+    for (const p of breachPts.fin) fin = Math.max(fin, _bv.copy(p).applyMatrix4(_bm).y);
+  }
+  return { snout, fin };
+}
+// f(D) 随 D 增大而降低：求 f(D) = target 的 D（0 … 20 米）
+function solveDrop(f, target) {
+  if (f(0) <= target) return 0;
+  let lo = 0, hi = 20;
+  for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (f(mid) > target) lo = mid; else hi = mid; }
+  return (lo + hi) / 2;
+}
+const hash01 = (n, k) => {
+  let x = Math.imul(n | 0, 374761393) ^ Math.imul(k + 1, 668265263);
+  x = Math.imul(x ^ (x >>> 13), 1274126177);
+  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+};
+// height：吻端最高点；top：吻端、胸鳍中最高的那一处（海面以上，米，按当时的体型）
+const breachVar = { key: '', original: true, angle: BREACH_PITCH, D: 0, dA: 0, height: 0, top: 0, range: null };
+// 时刻 t（Unix 秒）所在周期的跃身
+function breachVariant(t = Date.now() / 1000) {
+  const tb = Math.floor((t - C0) / PERIOD) * PERIOD;                       // 这一周期跃身开始（c = 0）的时刻
+  const key = `${tb}/${bodyScale}/${!!breachPts}/${breachTime}`;
+  if (breachVar.key === key) return breachVar;
+  const local = new Date(tb * 1000), m = local.getHours() * 60 + local.getMinutes();
+  const after = (m - breachTime + 1440) % 1440;                            // 这次跃身在设置的时刻之后几分钟
+  const v = { key, original: after < PERIOD / 60, angle: BREACH_PITCH, D: 0, dA: 0, height: 0, top: 0, range: null };
+  if (breachPts) {
+    const base = breachHeights(0, 0), full = base.snout;
+    v.height = full; v.top = Math.max(base.snout, base.fin);
+    if (!v.original) {
+      const n = tb / PERIOD;
+      v.angle = 30 + 120 * hash01(n, 0);
+      v.dA = v.angle - BREACH_PITCH;
+      const lowest = breachHeights(solveDrop((D) => breachHeights(D, v.dA).fin, 0), v.dA).snout;
+      const hi = Math.max(lowest, 0.6 * full);
+      v.range = [lowest, hi];
+      const want = lowest + (hi - lowest) * hash01(n, 1);
+      v.D = solveDrop((D) => breachHeights(D, v.dA).snout, want);
+      const h = breachHeights(v.D, v.dA);
+      v.height = h.snout; v.top = Math.max(h.snout, h.fin);
+    }
+  }
+  return Object.assign(breachVar, v);
+}
+
 // 周期时间 c 时的全部状态
 const _r = {};
 function bodyState(c, out) {
@@ -408,8 +479,10 @@ function bodyState(c, out) {
   const swimK = (1 - w) * amp / 0.022;
   out.c = c;
   out.x = _r.x; out.z = _r.z; out.yaw = _r.yaw;
-  out.y = TL.z(c) + 0.035 * swimK * Math.sin(phase - 1.0);
-  out.pitch = (pitchAuto + (TL.pitchKey(c) - pitchAuto) * w + 0.7 * swimK * Math.cos(phase - 1.0)) * deg;
+  const bv = breachVariant();
+  out.y = TL.z(c) - bv.D * liftBump(c) + 0.035 * swimK * Math.sin(phase - 1.0);
+  const pitchKey = TL.pitchKey(c) + bv.dA * pitchBump(c);
+  out.pitch = (pitchAuto + (pitchKey - pitchAuto) * w + 0.7 * swimK * Math.cos(phase - 1.0)) * deg;
   // 翻滚：跃身的翻身 + 转弯时向内侧倾斜
   out.bank = THREE.MathUtils.clamp(-2.3 * vs * _r.kappa, -0.35, 0.35) * (1 - w);
   out.roll = -TL.roll(c) * deg + out.bank;
@@ -485,6 +558,10 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
     const sk = byName.skull, mL = byName.mandible_L, mR = byName.mandible_R;
     const tailOf = (b) => new THREE.Vector3(...b.userData.tail).applyMatrix4(model.matrixWorld);
     if (sk && mL && mR) mouthGeo = { snout: sk.worldToLocal(tailOf(sk)), tipL: mL.worldToLocal(tailOf(mL)), tipR: mR.worldToLocal(tailOf(mR)) };
+    // 跃身高度用的点（静止姿势、模型坐标）：吻端；胸鳍从肱骨到指尖每根骨头的两端
+    const fin = bones.filter((b) => /^(humerus|radius|ulna|carpus|digit)/.test(b.name))
+      .flatMap((b) => [b.getWorldPosition(new THREE.Vector3()), tailOf(b)]);
+    if (sk && fin.length) breachPts = { snout: tailOf(sk), fin };
   }
 
   trackList = bones.filter((b) => b.userData.deform && (b.userData.group === 'skull' ||
@@ -720,13 +797,14 @@ function frameWhale(body = false) {
   frame.dist = fitDist(frame.head);
   return frame;
 }
-// 注视点 center、观看方向 _aimF（_aimR、_aimU 为画面的右、上）时，刚好看到全身的距离
-function fitDist(center) {
-  // 全身占画面的比例：小屏（手机，短边 < 500 CSS 像素）0.9，四周各留 5%；大屏 0.8，各留 10%
-  const MARGIN = Math.min(innerWidth, innerHeight) < 500 ? 0.9 : 0.8;
-  const tanV = Math.tan(camera.fov * deg / 2) * MARGIN, tanH = tanV * camera.aspect;
+// 全身占画面的比例：小屏（手机，短边 < 500 CSS 像素）0.9，四周各留 5%；大屏 0.8，各留 10%
+const frameTanV = () => Math.tan(camera.fov * deg / 2) * (Math.min(innerWidth, innerHeight) < 500 ? 0.9 : 0.8);
+// 注视点 center、观看方向 _aimF（_aimR、_aimU 为画面的右、上）时，刚好看到全身（高于 minY 的部分）的距离
+function fitDist(center, minY = -Infinity) {
+  const tanV = frameTanV(), tanH = tanV * camera.aspect;
   let D = controls.minDistance;
   for (const pt of trackPts) {
+    if (pt.y < minY) continue;
     _aimP.copy(pt).sub(center);
     const x = Math.abs(_aimP.dot(_aimR)), y = Math.abs(_aimP.dot(_aimU)), z = _aimP.dot(_aimF);
     D = Math.max(D, x / tanH - z, y / tanV - z, 1 - z);           // 点在相机前方、在视锥内
@@ -734,7 +812,9 @@ function fitDist(center) {
   return Math.min(D + 1.5, controls.maxDistance);                 // +1.5：尾鳍两翼、胸鳍的厚度等跟踪点以外的部分
 }
 // 跃身时的半水半空取景：相机在海面高度（y = 0）水平看，水线在画面正中；
-// 注视点在头部正上方 / 正下方的海面上，水平方位沿用 frameWhale 的方向，距离按全身取景（水上、水下对称）
+// 注视点在头部正上方 / 正下方的海面上，水平方位沿用 frameWhale 的方向。
+// 距离尽量近：整个跃身用同一个距离，让这次跃身出水的最高处（吻端或胸鳍，见 breachVariant）刚好在画面上沿以内；
+// 左右只看出水的部分。水下的身体（跃身开始时在 10 米以下）不再参与取景，否则为了水上水下对称要退得很远
 const split = { center: new THREE.Vector3(), dir: new THREE.Vector3(), dist: 0 };
 function frameSplit() {
   split.dir.set(frame.dir.x, 0, frame.dir.z);
@@ -745,7 +825,10 @@ function frameSplit() {
   _aimR.set(-_aimF.z, 0, _aimF.x);
   _aimU.set(0, 1, 0);
   split.center.set(frame.head.x, 0, frame.head.z);
-  split.dist = fitDist(split.center);
+  const top = Math.max(breachVariant().top, 2);                     // 很低的跃身也至少看到海面以上 2 米
+  // 最高处留 0.5 米、画面上沿只留 5%（全程同一距离，跃身的最高处也只在一瞬间）
+  const tanTop = Math.tan(camera.fov * deg / 2) * 0.95;
+  split.dist = Math.max(fitDist(split.center, 0), Math.min((top + 0.5) / tanTop, controls.maxDistance));
   return split;
 }
 // 放相机：注视点 head，相机在 head 后方 dist 处。相机留在原来的一侧（水下 / 水上）：沿原方向后退会穿过海面时
@@ -1550,6 +1633,9 @@ renderer.setAnimationLoop(() => {
 
 // 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
 window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE,
+  breachVariant, breachHeights,
+  get breachTime() { return breachTime; },
+  setBreachTime(min) { if (Number.isInteger(min) && min >= 0 && min < 1440) breachTime = min; },
   stage, hunt, dyn, mouth, startHunt, follow, track, setTrack, setBodyScale(k) { bodyScale = k; }, setLamp(on) { if (lamp.on !== on) $('lamp').click(); },
   trackPts: () => trackPts ?? [], get st() { return st; }, colPts: () => colPts, colCaps: () => colCaps, pushOutOfWhale, get school() { return school; } };
 if (stage.name) import('./game/app.js').catch((err) => { console.error(err); emit('error', String(err)); });

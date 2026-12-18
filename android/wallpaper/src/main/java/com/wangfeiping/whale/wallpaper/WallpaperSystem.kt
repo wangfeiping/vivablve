@@ -21,9 +21,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** 壁纸 / 屏保的设置：画面（场景）和播放方式。 */
-data class WallpaperConfig(val scene: String, val mode: Mode) {
+/**
+ * 壁纸 / 屏保的设置：画面（场景）、播放方式，和每天按原样跃身的本地时刻 [breachTime]（0 点起的分钟数，
+ * 默认 6:00；游戏里也用这个设置，见 whale.html 的 breachVariant）。
+ */
+data class WallpaperConfig(val scene: String, val mode: Mode, val breachTime: Int = DEFAULT_BREACH_TIME) {
     enum class Mode(val id: String) { LIVE("live"), VIDEO("video") }
+
+    fun toMap() = mapOf("scene" to scene, "mode" to mode.id, "breachTime" to breachTime)
+
+    companion object {
+        const val DEFAULT_BREACH_TIME = 6 * 60
+        const val MINUTES_PER_DAY = 24 * 60
+    }
 }
 
 data class Clip(val file: File, val seconds: Int, val width: Int, val height: Int)
@@ -46,10 +56,15 @@ class WallpaperSystem(context: Context, private val hdAllowed: () -> Boolean) {
     val component = ComponentName(app, WhaleWallpaperService::class.java)
 
     var config: WallpaperConfig
-        get() = WallpaperConfig(prefs["scene"] ?: "day", WallpaperConfig.Mode.entries.find { it.id == prefs["mode"] } ?: WallpaperConfig.Mode.LIVE)
+        get() = WallpaperConfig(
+            prefs["scene"] ?: "day",
+            WallpaperConfig.Mode.entries.find { it.id == prefs["mode"] } ?: WallpaperConfig.Mode.LIVE,
+            prefs["breachTime"]?.toIntOrNull()?.takeIf { it in 0 until WallpaperConfig.MINUTES_PER_DAY } ?: WallpaperConfig.DEFAULT_BREACH_TIME,
+        )
         set(value) {
             prefs.put("scene", value.scene)
             prefs.put("mode", value.mode.id)
+            prefs.put("breachTime", value.breachTime.toString())
             changed()
         }
 
