@@ -1,0 +1,63 @@
+/* 养殖游戏的界面。--safe-*：刘海、圆角的避让，由宿主应用设置 */
+:root { --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px); --safe-left: env(safe-area-inset-left, 0px); --safe-right: env(safe-area-inset-right, 0px);
+  --glass: rgba(11, 21, 32, .62); --line: rgba(220, 230, 238, .2); --accent: #5fb2e8; }
+html { -webkit-tap-highlight-color: transparent; }
+body { user-select: none; -webkit-user-select: none; }
+#hud button, #sheet button, #progress button { all: unset; box-sizing: border-box; cursor: pointer; }
+#hud button:focus-visible, #sheet button:focus-visible, #sheet input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+#hud #card { position: fixed; top: calc(12px + var(--safe-top)); left: calc(12px + var(--safe-left)); width: 190px; padding: 10px 14px 12px;
+  border-radius: 14px; background: var(--glass); box-shadow: inset 0 0 0 1px var(--line); }
+#card .title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+#card b { font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#w-stage { font-size: 12px; opacity: .75; white-space: nowrap; }
+.meter { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px; }
+.track { flex: 1; height: 5px; border-radius: 3px; background: rgba(220, 230, 238, .18); overflow: hidden; }
+.track i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--accent); transition: width .6s; }
+#m-mood i { background: #8fd6b4; }
+#m-growth i { background: #e5cd8a; }
+.track.low i { background: #ef8a6f !important; }
+
+#dock { position: fixed; left: 50%; bottom: calc(14px + var(--safe-bottom)); transform: translateX(-50%); display: flex; padding: 6px; border-radius: 20px;
+  background: var(--glass); box-shadow: inset 0 0 0 1px var(--line); max-width: calc(100vw - 16px); box-sizing: border-box; }
+#hud #dock button { position: relative; width: 62px; padding: 7px 0 5px; border-radius: 15px; text-align: center; font-size: 12px; }
+#hud #dock button:active { background: rgba(95, 178, 232, .35); }
+#dock svg { display: block; width: 24px; height: 24px; margin: 0 auto 2px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+#food { position: absolute; top: 2px; right: 8px; min-width: 18px; padding: 0 4px; box-sizing: border-box; border-radius: 9px; font: 600 11px/18px system-ui, sans-serif;
+  background: var(--accent); color: #0b1520; }
+
+#scrim { position: fixed; inset: 0; background: rgba(4, 10, 16, .35); }
+#sheet { position: fixed; left: 50%; bottom: 0; transform: translateX(-50%); width: min(460px, 100vw); max-height: 78vh; overflow-y: auto; box-sizing: border-box;
+  padding: 18px 20px calc(20px + var(--safe-bottom)); border-radius: 22px 22px 0 0; background: rgba(13, 25, 38, .96); box-shadow: inset 0 1px 0 var(--line); font-size: 15px; }
+#scrim[hidden], #sheet[hidden], #progress[hidden] { display: none; }
+#sheet h2 { margin: 0 0 14px; font-size: 19px; }
+#sheet h3 { margin: 16px 0 8px; font-size: 13px; font-weight: 500; opacity: .7; }
+#sheet p { margin: 12px 0; font-size: 13px; opacity: .75; }
+#sheet small { display: block; font-size: 13px; opacity: .7; }
+#sheet button { min-height: 40px; padding: 8px 16px; border-radius: 12px; background: rgba(95, 178, 232, .3); text-align: center; }
+#sheet button:active { background: rgba(95, 178, 232, .55); }
+#sheet button:disabled { opacity: .45; pointer-events: none; }
+#sheet .close { position: absolute; top: 8px; right: 10px; width: 44px; height: 44px; padding: 0; line-height: 44px; background: none; opacity: .7; }
+#sheet .row { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-top: 1px solid rgba(220, 230, 238, .1); }
+#sheet .row > div { flex: 1; min-width: 0; }
+#sheet .row > button { flex: none; }
+#sheet .wide { display: block; width: 100%; margin-top: 12px; background: var(--accent); color: #0b1520; font-weight: 600; }
+#sheet .wide.plain { background: rgba(220, 230, 238, .14); color: inherit; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+#sheet .chips button { background: rgba(220, 230, 238, .1); }
+#sheet .chips button[aria-pressed="true"] { background: rgba(95, 178, 232, .3); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.name, .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; }
+.name input { flex: 1; min-width: 0; max-width: 220px; padding: 9px 12px; border: 0; border-radius: 10px; background: rgba(220, 230, 238, .1); color: inherit; font: inherit; user-select: text; -webkit-user-select: text; }
+.switch input { width: 22px; height: 22px; accent-color: var(--accent); }
+#sheet .links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+#sheet .links button { background: none; font-size: 13px; padding: 8px; opacity: .8; text-decoration: underline; text-underline-offset: 3px; }
+
+#progress { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: rgba(4, 10, 16, .6); }
+#progress .track { flex: none; width: 220px; }
+#progress button { padding: 10px 22px; border-radius: 12px; background: rgba(220, 230, 238, .16); }
+#toast { position: fixed; left: 50%; top: calc(150px + var(--safe-top)); transform: translateX(-50%); max-width: 80vw; padding: 9px 16px; border-radius: 12px;
+  background: rgba(11, 21, 32, .85); opacity: 0; transition: opacity .25s; pointer-events: none; }
+#toast.show { opacity: 1; }
+.ripple { position: fixed; width: 20px; height: 20px; margin: -10px; border-radius: 50%; border: 2px solid rgba(220, 240, 255, .9); pointer-events: none; animation: ripple .8s ease-out forwards; }
+@keyframes ripple { to { transform: scale(5); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ripple { animation-duration: .01s; } .track i { transition: none; } }

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只备份养殖存档：购买权益以商店为准，录制的视频可以重录 -->
+<full-backup-content>
+    <include domain="file" path="farm.json" />
+</full-backup-content>

@@ -45,6 +45,8 @@
     background: rgba(95, 178, 232, .55); }
   #live-panel button.plain { background: rgba(220, 230, 238, .12); }
   #live-panel button:focus-visible { box-shadow: inset 0 0 0 2px #5fb2e8; }
+  /* 嵌在应用里（?stage=game | wallpaper）：不显示网页版的按钮，界面由 game/app.js 提供 */
+  .staged #pad, .staged #hunt-info { display: none; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -119,10 +121,21 @@ const $ = (id) => document.getElementById(id);
 const deg = Math.PI / 180;
 const smooth = THREE.MathUtils.smoothstep;
 
+// ------------------------------------------------------------ 嵌入应用（android/，以后还有 iOS）
+// 网址参数（都可省略，省略时就是普通网页）：
+//   stage=game | wallpaper   由 game/app.js 接管界面：养殖游戏，或只有画面的壁纸 / 屏保 / 录制
+//   dpr=1.5  fps=30  fish=1500   手机上减轻负担：渲染像素比上限、帧率上限、每群沙丁鱼的条数
+const query = new URLSearchParams(location.search);
+const queryNum = (key, def, lo, hi) => { const v = parseFloat(query.get(key)); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def; };
+const stage = { name: ['game', 'wallpaper'].includes(query.get('stage')) ? query.get('stage') : null,
+  fps: queryNum('fps', 0, 0, 240), paused: false, ready: false };
+if (stage.name) document.documentElement.classList.add('staged');
+const emit = (type, detail) => dispatchEvent(new CustomEvent(`whale:${type}`, { detail }));   // whale:ready | bite | error
+
 // ------------------------------------------------------------ 渲染器、相机、灯光、海洋
 const canvas = $('view');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, queryNum('dpr', 2, 0.5, 3)));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -508,16 +521,18 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
     ? '请通过本地 HTTP 服务打开本页（例如运行 python3 html5/tools/serve.py）。'
     : String(err && err.message || err);
   $('loading').innerHTML = `<div id="error">模型加载失败<br>${hint}</div>`;
+  emit('error', hint);
 });
 
 // 身体整体变换（与 whale_actions.py 相同，换到 glTF 的 Y 向上坐标）：
 //   平移到重心位置 · 航向 · 俯仰（抬头为正）· 翻滚 · 把重心移到原点
 const _m = new THREE.Matrix4(), _m2 = new THREE.Matrix4();
-function bodyMatrix(x, y, z, yaw, pitch, roll, out) {
+function bodyMatrix(x, y, z, yaw, pitch, roll, out, scale = 1) {
   out.makeTranslation(x, y, z);
   out.multiply(_m2.makeRotationY(yaw));
   out.multiply(_m2.makeRotationX(-pitch));
   out.multiply(_m2.makeRotationZ(roll));
+  if (scale !== 1) out.multiply(_m2.makeScale(scale, scale, scale));
   return out.multiply(_m2.makeTranslation(-com3.x, -com3.y, -com3.z));
 }
 
@@ -571,6 +586,7 @@ const _strokeAx = new THREE.Vector3();
 const TAIL_GAIN = 1.24;     // 游弋时摆尾幅度的放大倍数：尾尖上下各约 1.35 米（体长 13.6 米的 20% 峰峰值）
 let maneuverSum = 1;        // 机动弯曲在脊柱上的分配权重之和
 let twistSum = 1;           // 转弯时尾鳍附加翻转的分配权重之和
+let bodyScale = 1;          // 体型（养殖游戏里幼鲸较小）：绕重心等比缩放，1 = 成年
 const _q = new THREE.Quaternion(), _ax = new THREE.Vector3(), _iq = new THREE.Quaternion();
 function rot(bone, axis, angle) {
   if (!bone) return;
@@ -583,8 +599,9 @@ const JAW_MAX = 60 * deg;   // 最大张嘴角度（与模型的口腔深度相�
 const mouth = { jaw: 0, pouch: 0 };   // 张嘴 0–1、喉囊鼓起 0–1
 function poseWhale(st) {
   for (const b of bones) { b.quaternion.copy(b.userData.restQuat); b.position.copy(b.userData.restPos); }
-  bodyMatrix(st.x, st.y, st.z, st.yaw, st.pitch, st.roll, _body);
+  bodyMatrix(st.x, st.y, st.z, st.yaw, st.pitch, st.roll, _body, bodyScale);
   _m.copy(rootParentInv).multiply(_body).multiply(rootRestModel).decompose(root.position, root.quaternion, _s);
+  root.scale.copy(_s);
   // 脊柱：摆尾（波从头传向尾，腰椎以后幅度变大）+ 背弓
   //   游弋时（跃身关键帧不起作用时）：尾巴放直，摆尾围绕身体轴线上下对称，幅度按真实座头鲸
   //   （尾尖上下各约 1.35 米，峰峰值约体长的 20%，尾鳍与身体夹角约 ±31°）；
@@ -861,7 +878,7 @@ function updateControls() {
 // 鱼吃完以后鲸鱼去追航线上的自己（求拦截点：多少秒后航线上的位置刚好能以回程速度游到），
 // 追上、方向一致后 6 秒内平滑回到时间轴的动作。
 const SCHOOL_URL = './models/sardine-fish-lod.glb';
-const SCHOOL_N = 5000, BITE = 2000;
+const SCHOOL_N = Math.round(queryNum('fish', 5000, 100, 5000)), BITE = Math.round(SCHOOL_N * 0.4);
 const HUNT = {
   cruise: 2.6, lunge: 4.5, ret: 3.6,      // 靠近、冲刺、回航线的速度（米/秒）
   stage: 24,                              // 冲刺前在鱼群侧面多远处调头（米）
@@ -1247,7 +1264,7 @@ function updateHunt(dt, c) {
     case 'pass':
       // 穿过鱼群后保持方向游一段；闭嘴时吃够定额，6 秒后再绕回来或回航线
       stepDyn(dt, _want.copy(dyn.heading), (HUNT.lunge + HUNT.cruise) / 2, 0.25);
-      if (hunt.t >= 1 && !hunt.finished) { finishBite(); hunt.finished = true; }
+      if (hunt.t >= 1 && !hunt.finished) { finishBite(); hunt.finished = true; emit('bite', { eaten: hunt.eaten, total: SCHOOL_N, left: school.count }); }
       if (hunt.t > 6) {
         if (school.count > 0) {
           hunt.side = Math.sign(_tp.subVectors(dyn.pos, target).dot(hunt.axis)) || -hunt.side;
@@ -1484,6 +1501,7 @@ const clock = new THREE.Clock();
 let lastWall = performance.now();
 renderer.setAnimationLoop(() => {
   const wall = performance.now(), gap = (wall - lastWall) / 1000;
+  if (stage.paused || (stage.fps > 0 && gap * 1000 < 1000 / stage.fps - 3)) return;   // 留 3 毫秒：垂直同步的时刻略有抖动
   lastWall = wall;
   const dt = Math.min(clock.getDelta(), 0.1);
   if (model) {
@@ -1527,11 +1545,14 @@ renderer.setAnimationLoop(() => {
   track.finalDist = camera.position.distanceTo(controls.target);
   ocean.render();
   if (live.rec?.encoder) { live.rec.capture(); if (live.rec.done) liveFinish(live.rec); }
+  if (model && !stage.ready) { stage.ready = true; emit('ready'); }
 });
 
 // 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
 window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE,
-  hunt, dyn, mouth, startHunt, follow, track, get st() { return st; }, colPts: () => colPts, colCaps: () => colCaps, pushOutOfWhale, get school() { return school; } };
+  stage, hunt, dyn, mouth, startHunt, follow, track, setTrack, setBodyScale(k) { bodyScale = k; }, setLamp(on) { if (lamp.on !== on) $('lamp').click(); },
+  trackPts: () => trackPts ?? [], get st() { return st; }, colPts: () => colPts, colCaps: () => colCaps, pushOutOfWhale, get school() { return school; } };
+if (stage.name) import('./game/app.js').catch((err) => { console.error(err); emit('error', String(err)); });
 </script>
 </body>
 </html>
