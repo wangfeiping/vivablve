@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="backdrop">#0B1520</color>
-    <color name="icon_background">#110244</color>
+    <color name="icon_background">#FFFFFF</color>
     <style name="Theme.Whale" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/backdrop</item>
         <item name="android:colorAccent">#5FB2E8</item>
