@@ -4,7 +4,7 @@
   1. cut_lips()：沿模型上已有的 S 形唇线（吻端上侧 → 眼前向下 → 眼下的口角）把网格切开，
      上唇一侧归头骨，下唇一侧归下颌骨；口角以后不切（口缝到此为止）。
   2. finish()（自动蒙皮之后）：
-       - 补口腔：上颚（拱形）、口腔底（深盆 + 舌头隆起）、咽部（上颚和口腔底在口角后汇合），
+       - 补口腔：上颚（宽平的白色骨板：中线腭脊隆起，两侧纵向凹沟）、口腔底（深盆 + 舌头隆起）、咽部（上颚和口腔底在口角后汇合），
          网格的外圈就是切口的唇缘，接缝处顶点重合，不留缝；
        - 鲸须：每侧一条从上颚边缘垂下的条带，贴图画出一片片鲸须板和下缘的须毛（alpha 裁切）；
        - 权重：上颌、上颚、鲸须只跟头骨；下唇、口腔底跟左右下颌骨；口角附近和喉部
@@ -33,6 +33,24 @@ POUCH_MAX = 1.1      # 喉囊鼓起的最大位移（米）
 FIN_GROUPS = ('scapula', 'humerus', 'radius', 'ulna', 'carpus', 'digit')
 
 U_, J_, B_ = 1, 2, 3                                   # 面的归属：上颌 / 下颌 / 口角以后
+
+
+# 上颚横截面（u ∈ [-1, 1] 横跨口腔）：中线腭脊向下突出，两侧各一条纵向凹沟，再往外是向鲸须根部
+# 下斜的肩（上颌骨边缘）。数值是米
+RIDGE_D, RIDGE_W = 0.30, 0.15        # 腭脊突出、半宽
+GROOVE_D, GROOVE_U, GROOVE_W = 0.14, 0.40, 0.12
+SHOULDER_D = 0.06
+NC = 60                              # 口腔网格的列数（横向）；靠唇缘和中线都要密
+_t = np.linspace(-1, 1, NC + 1)
+PALATE_U = np.sin(np.pi / 2 * (0.55 * _t + 0.45 * _t ** 3))
+
+
+def palate_relief(u, yo):
+    a = np.abs(u)
+    along = sstep(0.3, 1.3, yo) * (1 - 0.5 * sstep(YC - 0.8, YC + 0.2, yo))
+    return along * (GROOVE_D * np.exp(-((a - GROOVE_U) / GROOVE_W) ** 2)
+                    - RIDGE_D * np.exp(-(a / RIDGE_W) ** 2)
+                    - SHOULDER_D * sstep(0.55, 0.86, a))
 
 
 def zl(yo):
@@ -122,7 +140,8 @@ def _noise(rng, h, w, scale):
 
 
 def mouth_texture():
-    """上半张：上颚（深灰，中线一条腭缝和横向腭褶）；下半张：口腔底和舌头（浅灰带粉，纵向褶）。
+    """上半张：上颚（上颌骨、腭骨的腹面：象牙白的骨质顶板，中线一道淡粉的腭脊，横向细腭褶，
+    两侧靠鲸须根部是灰褐的齿龈）；下半张：口腔底和舌头（浅灰带粉，纵向褶）。
     u 横跨口腔（0 = 左唇缘，1 = 右唇缘），v 从吻端到咽部。"""
     rng = np.random.default_rng(7)
     H, W = 1024, 512
@@ -131,12 +150,21 @@ def mouth_texture():
     # 上颚
     v = np.linspace(0, 1, H // 2)[:, None]
     n = _noise(rng, H // 2, W, 24)
+    fine = _noise(rng, H // 2, W, 5)
     ridge = 0.5 + 0.5 * np.cos(2 * np.pi * (v * 46 + 0.6 * np.abs(u - 0.5)))
-    raphe = np.exp(-((u - 0.5) / 0.012) ** 2)
-    base = 0.30 + 0.06 * n - 0.05 * ridge * (np.abs(u - 0.5) < 0.42) - 0.08 * raphe
-    out[:H // 2, :, 0] = base * 0.95
-    out[:H // 2, :, 1] = base * 0.96
-    out[:H // 2, :, 2] = base * 1.06
+    # 贴图按列均匀展开，而网格的列按 PALATE_U 分布：换算成网格里的 u（-1 … 1），和 palate_relief 对齐
+    au = np.abs(np.interp(u, np.linspace(0, 1, len(PALATE_U)), PALATE_U))
+    keel = np.exp(-(au / RIDGE_W) ** 2)                   # 腭脊（中线隆起）
+    groove = np.exp(-((au - GROOVE_U) / GROOVE_W) ** 2)   # 两侧凹沟
+    raphe = np.exp(-(au / 0.012) ** 2)                    # 脊顶一条细缝
+    gum = sstep(0.74, 0.88, au)                           # 鲸须根部
+    flank = np.exp(-((au - 1.25 * RIDGE_W) / (0.5 * RIDGE_W)) ** 2)   # 腭脊两侧的坡脚
+    # 上颚朝下，平时背光，起伏主要靠贴图里画出的明暗（凹处暗、脊顶亮）来显出来
+    lum = (0.84 + 0.05 * n + 0.03 * fine - 0.035 * ridge * (au < 0.74) + 0.08 * keel - 0.10 * raphe
+           - 0.12 * flank - 0.22 * groove - 0.30 * gum)
+    out[:H // 2, :, 0] = lum * (1.00 + 0.02 * keel)
+    out[:H // 2, :, 1] = lum * (0.97 - 0.10 * keel - 0.03 * gum)
+    out[:H // 2, :, 2] = lum * (0.92 - 0.08 * keel - 0.08 * gum)
     # 口腔底：纵向褶（随口宽方向分布）+ 斑驳；舌头部分（后段中间）偏粉
     v = np.linspace(0, 1, H // 2)[:, None]
     n = _noise(rng, H // 2, W, 16)
@@ -173,11 +201,12 @@ def baleen_texture():
     hair = (rng.random((1, W * 2))[:, ::2] < 0.55)
     hair_end = pl + fl * (0.4 + 0.6 * rng.random((1, W)))
     in_hair = (~in_plate) & (v < hair_end) & hair
-    lum = np.where(in_plate, 0.07 + 0.05 * edge + 0.06 * streak + 0.02 * n,
-                   0.30 + 0.12 * streak)
-    out[:, :, 0] = lum * 1.02
-    out[:, :, 1] = lum * 1.00
-    out[:, :, 2] = lum * 0.95
+    # 鲸须板深灰，往下缘渐浅；须毛浅米色（张嘴时从口腔里看到的主要是这一层须毛）
+    lum = np.where(in_plate, 0.10 + 0.05 * edge + 0.06 * streak + 0.02 * n + 0.22 * sstep(0.35, 0.9, v / pl),
+                   0.62 + 0.18 * streak)
+    out[:, :, 0] = lum * 1.04
+    out[:, :, 1] = lum * 0.98
+    out[:, :, 2] = lum * np.where(in_plate, 0.92, 0.80)
     # 板与板之间留一点缝（看得出一片片）
     gap = (f < 0.06) | (f > 0.94)
     alpha = np.where(in_plate & ~(gap & (v > 0.15)), 1.0, 0.0)
@@ -265,7 +294,7 @@ def finish(mesh_ob, info):
         halves[side] = (Q, s / s[-1], idx)
 
     # ---- 口腔网格：行 = 沿唇缘的位置（吻端 → 口角 → 咽部），列 = 横跨口腔 u ∈ [-1, 1]
-    NR, NBK, NC = 110, 10, 26
+    NR, NBK = 110, 10
     tf = (np.linspace(0, 1, NR + 1)) ** 1.15            # 吻端处行稍密
     rows = []                                            # 每行：左唇缘点、右唇缘点、是否在口角之后、s
     for t in tf:
@@ -277,7 +306,7 @@ def finish(mesh_ob, info):
             p[0] *= 1 - 0.35 * s
             p[1] = sn + YC + s * (YB - YC)
         rows.append((pl, pr, s))
-    us = np.sin(np.linspace(-np.pi / 2, np.pi / 2, NC + 1))   # 靠唇缘的列密一些：口腔底在那里陡降成侧壁
+    us = PALATE_U          # 靠唇缘的列密（口腔底在那里陡降成侧壁），中线也密（腭脊、凹沟）
 
     def q_palate(u):
         return (1 - np.abs(u) ** 2.2) ** 0.6
@@ -296,7 +325,10 @@ def finish(mesh_ob, info):
             dn = ray(base - np.array([0, 0, 0.01]), (0, 0, -1))
             up = up if up is not None else 0.0
             dn = dn if dn is not None else 0.0
-            hp = min(0.55 * up, 0.40) * q_palate(u) * shrink
+            # 上颚：上颌骨、腭骨的腹面是一块宽大平坦的骨板（只微微上拱），正中一道腭脊向下隆起，
+            # 两侧边缘挂鲸须
+            # 往上（凹沟）最多到上颌骨厚度的 0.6，吻端骨板薄，不能顶穿
+            hp = min(min(0.30 * up, 0.22) * q_palate(u) + palate_relief(u, yo), 0.6 * up) * shrink
             depth = min(0.80 * dn, 1.30) * p_floor(u) * shrink
             # 舌头：口腔底后段中间隆起
             tongue = 0.45 * depth * sstep(YC - 2.2, YC - 1.0, yo) * (1 - sstep(YC - 0.3, YC + 0.2, yo)) \
@@ -397,7 +429,8 @@ def finish(mesh_ob, info):
             c0 = int(min(NC - 1, np.floor(cu)))
             w = cu - c0
             pt = palate[r, c0] * (1 - w) + palate[r, c0 + 1] * w
-            h = 0.08 + 0.55 * sstep(0.35, 1.7, yo) * (1 - 0.45 * sstep(2.5, YC, yo))
+            # 口角附近唇线急降，鲸须要收短，否则闭嘴时会从口角露出来
+            h = 0.08 + 0.55 * sstep(0.35, 1.7, yo) * (1 - 0.45 * sstep(2.5, 2.9, yo) - 0.5 * sstep(2.8, YC - 0.1, yo))
             dn = ray(pt - np.array([0, 0, 0.01]), (0, 0, -1))
             h = min(h, 0.85 * dn) if dn else h
             pb = pt + np.array([-side * 0.18 * h, 0, -h])
