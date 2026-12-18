@@ -390,7 +390,7 @@ const burst = (c) => smooth(c, -10, -7) * (1 - smooth(c, 10, 14));
 // 这个时刻可以设置（网址参数 breach=H:MM，或 whale.setBreachTime(分钟)；应用里在壁纸设置中）。
 // 设置的时刻不是整 10 分时（或时区不是整 10 分，如 UTC+5:45）取它以后的第一次。其余每次由跃身的 UTC 时刻得到两个
 // 随机数（同一次跃身在各处都一样）：
-//   出水仰角  30°–150°（90° 竖直，超过 90° 越过竖直向后仰）
+//   出水仰角  30°–90°（90° 竖直；不越过竖直：落水后只能沿航线向前游，后仰的鲸落水时会被甩回头朝前，像翻跟头）
 //   出水高度  吻端的最高点，在“胸鳍最高处刚到海面”和原样跃身吻端高度的 60% 之间
 // 做法：跃身那几秒在关键帧的俯仰上叠加 dA·pitchBump(c)、在深度上减去 D·liftBump(c)（升得低一些，节奏不变），
 // 两个凸包在跃身前后都是 0，所以和前后的游弋照样连续。D 由二分法按高度反解。
@@ -440,7 +440,7 @@ function breachVariant(t = Date.now() / 1000) {
     v.height = full; v.top = Math.max(base.snout, base.fin);
     if (!v.original) {
       const n = tb / PERIOD;
-      v.angle = 30 + 120 * hash01(n, 0);
+      v.angle = 30 + 60 * hash01(n, 0);
       v.dA = v.angle - BREACH_PITCH;
       const lowest = breachHeights(solveDrop((D) => breachHeights(D, v.dA).fin, 0), v.dA).snout;
       const hi = Math.max(lowest, 0.6 * full);
@@ -812,10 +812,9 @@ function fitDist(center, minY = -Infinity) {
   return Math.min(D + 1.5, controls.maxDistance);                 // +1.5：尾鳍两翼、胸鳍的厚度等跟踪点以外的部分
 }
 // 跃身时的半水半空取景：相机在海面高度（y = 0）水平看，水线在画面正中；
-// 注视点在头部正上方 / 正下方的海面上，水平方位沿用 frameWhale 的方向。
-// 距离尽量近：整个跃身用同一个距离，让这次跃身出水的最高处（吻端或胸鳍，见 breachVariant）刚好在画面上沿以内；
-// 左右只看出水的部分。水下的身体（跃身开始时在 10 米以下）不再参与取景，否则为了水上水下对称要退得很远
-const split = { center: new THREE.Vector3(), dir: new THREE.Vector3(), dist: 0 };
+// 注视点在身体中心正上方 / 正下方的海面上，水平方位沿用 frameWhale 的方向。
+// 只改角度不改距离：距离沿用跟踪时保持的距离（track.dist，观赏者已经调好的画面大小），跃身时不推近也不拉远
+const split = { center: new THREE.Vector3(), dir: new THREE.Vector3() };
 function frameSplit() {
   split.dir.set(frame.dir.x, 0, frame.dir.z);
   if (split.dir.lengthSq() < 1e-8) split.dir.set(1, 0, 0).applyQuaternion(camera.quaternion).setY(0);
@@ -825,10 +824,6 @@ function frameSplit() {
   _aimR.set(-_aimF.z, 0, _aimF.x);
   _aimU.set(0, 1, 0);
   split.center.set(frame.head.x, 0, frame.head.z);
-  const top = Math.max(breachVariant().top, 2);                     // 很低的跃身也至少看到海面以上 2 米
-  // 最高处留 0.5 米、画面上沿只留 5%（全程同一距离，跃身的最高处也只在一瞬间）
-  const tanTop = Math.tan(camera.fov * deg / 2) * 0.95;
-  split.dist = Math.max(fitDist(split.center, 0), Math.min((top + 0.5) / tanTop, controls.maxDistance));
   return split;
 }
 // 放相机：注视点 head，相机在 head 后方 dist 处。相机留在原来的一侧（水下 / 水上）：沿原方向后退会穿过海面时
@@ -858,10 +853,10 @@ $('aim').addEventListener('click', () => {
 // 摄像机按钮：自动跟踪（再按一次关闭）。每帧把注视点放在身体中心（重心，摆尾时几乎不动），保持观看方向；
 // 开始跟踪时按全身取景求出距离，此后一直保持与身体中心的这个距离——尾鳍上下摆动不再让镜头推近拉远。
 // 跟踪时鼠标仍可绕鲸鱼旋转（改变观看方向），滚轮可以改变保持的距离；按方向键会关闭跟踪
-// 跃身时（跟踪中）：镜头在 SPLIT_TIME 秒内平滑转到海面高度，半水半空地看完整个跃身；
+// 跃身时（跟踪中）：镜头在 SPLIT_TIME 秒内平滑转到海面高度，半水半空地看完整个跃身（只改角度，距离仍是跟踪时保持的距离）；
 // 鲸鱼落回水里、全身（所有跟踪点）都在水面 SPLIT_DEPTH 米以下后，再平滑转回水下跟踪
 const SPLIT_START = -0.5, SPLIT_TIME = 2, SPLIT_DEPTH = 0.3;
-const track = { on: false, dist: 0, splitOn: false, k: 0, distS: 0 };
+const track = { on: false, dist: 0, splitOn: false, k: 0 };
 const _pU = new THREE.Vector3(), _tU = new THREE.Vector3(), _pS = new THREE.Vector3();
 // 全身最高的跟踪点的高度（海面 y = 0）
 function whaleTop() {
@@ -898,14 +893,11 @@ function fitTrack(under) {
 $('track').addEventListener('click', () => setTrack(!track.on));
 function updateTrack(dt) {
   if (!track.on) return;
-  // 需要拉远时立即拉远，可以推近时慢慢推近
-  const ease = (cur, want) => (want > cur ? want : cur + (want - cur) * (1 - Math.exp(-dt / 3)));
   // 转换的进度按周期时间（墙钟）走，不受帧率影响（慢机器上 dt 被限制在 0.1 秒）
   const c = st.c, dc = THREE.MathUtils.clamp(c - (track.lastC ?? c), 0, 1);
   track.lastC = c;
   if (!track.splitOn && isBreachTime(c)) {
     track.splitOn = true;
-    if (track.k === 0) track.distS = 0;
   } else if (track.splitOn && c >= 3 && !isBreachTime(c)) {
     track.splitOn = false;
   } else if (track.splitOn && c < SPLIT_START) {
@@ -916,17 +908,15 @@ function updateTrack(dt) {
   // 水下跟踪：注视点 = 身体中心，距离保持开始跟踪时取景的距离；用户用滚轮缩放过就按同样的比例改变保持的距离。
   // 滚轮在两帧之间（事件里）移动相机：与上一帧最后（防穿模推开之后）的距离比较；推开本身不算缩放，否则距离会越推越远。
   // controls.update 里（阻尼）发生的缩放在主循环里处理（zoomTrack）
-  if (track.k === 0 && track.placed && track.finalDist > 0) zoomTrack(track.finalDist, camera.position.distanceTo(controls.target));
+  // 半水半空取景完全转好以后（k = 1）相机到注视点的距离也是 track.dist，同样可以缩放；转换途中不算
+  if ((track.k === 0 || track.k === 1) && track.placed && track.finalDist > 0) zoomTrack(track.finalDist, camera.position.distanceTo(controls.target));
   const f = frameWhale(true);
-  if (track.k > 0) {
-    const sp = frameSplit();
-    track.distS = ease(track.distS, sp.dist);
-  }
+  if (track.k > 0) frameSplit();
   // 跃身前后（转换过程中）一律按水下取景，结束后回到水下跟踪
   placeCamera(f.head, f.dir, track.dist, track.k > 0 || camera.position.y < 0);
   if (w > 0) {
     _pU.copy(camera.position); _tU.copy(controls.target);
-    _pS.copy(split.center).addScaledVector(split.dir, -track.distS);
+    _pS.copy(split.center).addScaledVector(split.dir, -track.dist);
     camera.position.lerpVectors(_pU, _pS, w);
     controls.target.lerpVectors(_tU, split.center, w);
   }
@@ -1623,7 +1613,7 @@ renderer.setAnimationLoop(() => {
   updateLamp(dt);
   const preCtl = camera.position.distanceTo(controls.target);
   updateControls();
-  if (track.on && track.k === 0) zoomTrack(preCtl, camera.position.distanceTo(controls.target));
+  if (track.on && (track.k === 0 || track.k === 1)) zoomTrack(preCtl, camera.position.distanceTo(controls.target));
   if (model && pushOutOfWhale(camera.position, CAM_MARGIN)) camera.lookAt(controls.target);
   track.finalDist = camera.position.distanceTo(controls.target);
   ocean.render();
