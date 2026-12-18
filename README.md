@@ -1,6 +1,6 @@
-# Whale
+# Viva Blve
 
-Virtual World, Whale Companionship
+Virtual World, Virtual Ocean, Whale Companionship
 
 
 - `html5/`：网页版（`python3 html5/tools/serve.py` 后打开 http://localhost:8000/whale.html ）
