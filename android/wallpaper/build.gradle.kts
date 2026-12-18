@@ -3,6 +3,6 @@ plugins {
     alias(libs.plugins.kotlin)
 }
 
-android { namespace = "com.wangfeiping.vivablve.wallpaper" }
+android { namespace = "com.wangfeiping.vivorb.wallpaper" }
 
 dependencies { implementation(project(":core")) }

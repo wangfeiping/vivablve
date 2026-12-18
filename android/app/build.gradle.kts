@@ -16,9 +16,9 @@ val versionParts: List<Int> = Regex("""^v?(\d+)\.(\d+)\.x-android(?:-(\d+)-g[0-9
     ?: listOf(0, 1, 0)
 
 android {
-    namespace = "com.wangfeiping.vivablve"
+    namespace = "com.wangfeiping.vivorb"
     defaultConfig {
-        applicationId = "com.wangfeiping.vivablve"
+        applicationId = "com.wangfeiping.vivorb"
         versionCode = versionParts[0] * 1_000_000 + versionParts[1] * 10_000 + versionParts[2]
         versionName = versionParts.joinToString(".")
     }

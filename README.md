@@ -1,4 +1,4 @@
-# Viva Blve
+# VIVORB
 
 Virtual World, Virtual Ocean, Whale Companionship
 
