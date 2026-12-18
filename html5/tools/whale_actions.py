@@ -286,10 +286,85 @@ def roll(t, ctx):
     return body, rots
 
 
+# ---------------------------------------------------------------- 睡眠（log，logging）
+# 照实拍：鲸鱼在海面漂着休息，背部露出水面，像一根横躺的原木（log）。身体基本水平（略低头：模型静止时头比背高），
+# 背部、背鳍露出水面，头部露出一点；尾巴停在游动时摆尾的最低处、自然下垂，胸鳍比游动时低 30°；
+# 身体基本不动，随海浪轻轻起伏；隔一阵头部抬起一点、浮出换气。
+# whale.html 每小时 29 分随机选中时连续睡 30 分钟（LOG_* 的数值、睡姿、起伏、换气两边相同；起游、漂回见 whale.html）。
+# 时间轴（秒）：0–2 直游；2–26 滑行减速，同时上浮到海面（2–16），游姿渐变成睡姿；26–48 漂着睡，32–44 换一次气
+LOG_LEAD = 2.0           # 睡前直游的时间
+LOG_TD = 24.0            # 滑行减速的时间（前进 v·TD/2 米）
+LOG_TR = 14.0            # 上浮到海面的时间
+LOG_LEN = 48.0
+LOG_FROM = -4.6          # 游弋的深度（重心 Z）
+LOG_DEPTH = -0.65        # 睡眠时重心的深度：头顶露出约 0.47 米，背鳍约 0.46 米，背部约 0.26–0.34 米
+LOG_PITCH = -6.0         # 低头（度）
+LOG_FIN = math.radians(30)              # 胸鳍放低
+LOG_PH_LOW = 2.6 - math.pi / 2          # 尾巴停在摆尾最低处时的相位（尾鳍高度 ≈ sin(相位 - 2.6)）
+LOG_BOB = (0.07, 7.3, 0.04, 4.7)        # 随海浪起伏：(振幅 米, 周期 秒) × 2
+LOG_PITCH_BOB = 0.6      # 俯仰随浪（度）
+LOG_ROLL_BOB = 1.5       # 左右摇（度）
+LOG_ROLL_P = 9.1
+LOG_BREATH_T = 32.0      # 这一段里换气开始的时刻
+LOG_BREATH_LEN = 12.0    # 换气：3.5 秒抬起、停 2.5 秒、6 秒落回
+LOG_BREATH_UP = 0.3      # 换气时抬高（米）
+LOG_BREATH_PITCH = 3.0   # 换气时抬头（度）
+LOG_BLOW = 3.0           # 换气开始后几秒喷气（whale-rig.html 在这一刻放出水雾）
+
+
+def log_breath(x):
+    """换气的起落（x = 这次换气开始后的秒数）：0 → 1 → 0"""
+    return smoothstep(0, 3.5, x) * (1 - smoothstep(6, LOG_BREATH_LEN, x))
+
+
+def log_dist(t, v):
+    """沿直线前进的距离：直游，再按 v·(1 - smoothstep) 减速到停"""
+    if t <= LOG_LEAD:
+        return v * t
+    x = min(1.0, (t - LOG_LEAD) / LOG_TD)
+    return v * LOG_LEAD + v * LOG_TD * (x - x ** 3 + x ** 4 / 2)
+
+
+def log(t, ctx):
+    """返回 (身体整体变换 4x4, {骨骼名: [(世界轴, 角度), ...]})"""
+    v, h = TURN_V, 0.02
+    k = smoothstep(LOG_LEAD, LOG_LEAD + LOG_TD, t)               # 游姿 → 睡姿
+    zf = lambda tt: LOG_FROM + (LOG_DEPTH - LOG_FROM) * smoothstep(LOG_LEAD, LOG_LEAD + LOG_TR, tt)
+    dz = (zf(t + h) - zf(t - h)) / (2 * h)
+    du = (log_dist(t + h, v) - log_dist(t - h, v)) / (2 * h)
+    b = log_breath(t - LOG_BREATH_T)
+    b1, p1, b2, p2 = LOG_BOB
+    wave = b1 * math.sin(2 * math.pi * t / p1) + b2 * math.sin(2 * math.pi * t / p2 + 1.3)
+    pitch = (math.degrees(math.atan2(dz, max(du, 0.5)))
+             + k * (LOG_PITCH + LOG_PITCH_BOB * math.sin(2 * math.pi * t / p1 + 1.2) + LOG_BREATH_PITCH * b))
+    roll = -k * LOG_ROLL_BOB * math.sin(2 * math.pi * t / LOG_ROLL_P + 0.4)      # whale.html 的翻滚角取反（见 breach）
+    # 沿 -Y 游，停在原点
+    pos = Vector((0, log_dist(LOG_LEN, v) - log_dist(t, v), zf(t) + k * (wave + LOG_BREATH_UP * b)))
+    body = (Matrix.Translation(pos)
+            @ Matrix.Rotation(math.radians(-pitch), 4, 'X')
+            @ Matrix.Rotation(math.radians(roll), 4, 'Y')
+            @ Matrix.Translation(-ctx['com']))
+    spine = ctx['spine']
+    n = len(spine)
+    amp = 0.022 * TAIL_GAIN
+    phase = 2 * math.pi * 0.3 * t
+    rots = {}
+    for i, name in enumerate(spine):
+        w = i / (n - 1)
+        env = smoothstep(0.3, 0.75, w)
+        stroke = (1 - k) * amp * env * math.sin(phase - 4.2 * w)
+        droop = k * amp * env * math.sin(LOG_PH_LOW - 4.2 * w)    # 尾巴停在摆尾的最低处
+        rots[name] = [(AX_X, ctx['straighten'][i] + stroke + droop)]
+    for s, sg in (('L', -1), ('R', 1)):                          # 左鳍（+X）绕 Y 转负角 = 抬起
+        rots[f'humerus_{s}'] = [(AX_Y, sg * (-0.1 - LOG_FIN * k))]
+    return body, rots
+
+
 ACTIONS = {
     'breach': (breach, BREACH_LEN),
     'turn': (turn, TURN_LEN),
     'roll': (roll, ROLL_LEN),
+    'log': (log, LOG_LEN),
 }
 
 

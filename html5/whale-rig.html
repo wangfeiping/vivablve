@@ -87,6 +87,7 @@
   <div class="row"><span>跃身出海</span><button class="act-btn" data-act="breach">▶ 预览</button></div>
   <div class="row"><span>侧身急转</span><button class="act-btn" data-act="turn" title="海面下侧翻、扬起胸鳍，绕一圈后翻回正面">▶ 预览</button></div>
   <div class="row"><span>翻身</span><button class="act-btn" data-act="roll" title="沿直线游，同时以身体为轴翻转一圈">▶ 预览</button></div>
+  <div class="row"><span>睡眠</span><button class="act-btn" data-act="log" title="海面上漂着休息（logging）：背部露出水面，像一根横躺的原木；随浪起伏，隔一阵浮出换气">▶ 预览</button></div>
   <div class="row"><label for="o-time">时间</label><input type="range" id="o-time" min="0" max="8" step="0.01" value="0"><output id="v-time">0.0s</output></div>
   <div class="row"><label for="o-rate">播放速度</label><input type="range" id="o-rate" min="0.1" max="1.5" step="0.05" value="1"><output id="v-rate">1.00</output></div>
   <div class="row"><label for="o-loop">循环播放</label><input type="checkbox" id="o-loop" checked></div>
@@ -178,8 +179,8 @@ resize();
 let model, materials = [], bones = [], byName = {}, home, radius = 1;
 const pouchMeshes = [];                                  // 带「喉囊」形变目标的网格（身体、口腔各一块）
 let mixer, restPlacement;
-const actions = {};                                      // 烘焙进模型的动作：breach 跃身出海、turn 侧身急转、roll 翻身
-const ACT_VIEW = { breach: 'boat', turn: 'under', roll: 'under' };         // 切换动作时的默认视角
+const actions = {};                                      // 烘焙进模型的动作：breach 跃身出海、turn 侧身急转、roll 翻身、log 睡眠
+const ACT_VIEW = { breach: 'boat', turn: 'under', roll: 'under', log: 'half' };   // 切换动作时的默认视角
 let boneLines, jointPts;
 const hiddenGroups = new Set();
 
@@ -226,6 +227,8 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
         headSamples.push({ bone: sk, local: sk.worldToLocal(world) });
       }
     }
+    // 喷气孔（睡眠换气时从这里喷气；与 whale.html 的 BLOWHOLE 相同，模型坐标）
+    sk.userData.blowLocal = sk.worldToLocal(new THREE.Vector3(0, 3.82, 4.0).applyMatrix4(model.matrixWorld));
   }
   buildSkeletonView();
   buildLegend();
@@ -434,8 +437,8 @@ $('b-collapse').addEventListener('click', (e) => {
   e.currentTarget.title = collapsed ? '展开控制面板' : '收起控制面板';
 });
 
-// ------------------------------------------------------------ 动作：跃身出海、侧身急转、翻身
-// 动画片段 breach、turn、roll 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
+// ------------------------------------------------------------ 动作：跃身出海、侧身急转、翻身、睡眠
+// 动画片段 breach、turn、roll、log 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
 // 每个动作有自己的“▶ 预览”按钮；时间、播放速度、循环、海洋环境、视角对当前的动作起作用。
 const SKY = new THREE.Color(0x9cc4dc), STUDIO_BG = scene.background.clone();
 // 海洋环境（海面、天空、雪山、水下、浪花）：见 env/ocean.js
@@ -580,6 +583,20 @@ function updateDaylight(dt) {
   if ($('o-flow').checked && ocean.enabled) setHour(ocean.hour + dt * +$('o-flowrate').value / 60);
 }
 
+// 睡眠（log）片段里喷气的时刻：whale_actions.py 的 LOG_BREATH_T + LOG_BLOW。喷气与 whale.html 的 updateBlow 相同
+const LOG_BLOW = 35;
+function blow() {
+  const sk = byName.skull;
+  if (!sk) return;
+  const p = sk.userData.blowLocal.clone().applyMatrix4(sk.matrixWorld);
+  for (let i = 0; i < 70; i++) {
+    const a = Math.random() * Math.PI * 2, r = Math.random() * 0.25, out = 0.2 + Math.random() * 0.7;
+    ocean.splash.spawn(p.x + Math.cos(a) * r, Math.max(p.y, 0) + 0.05, p.z + Math.sin(a) * r,
+      Math.cos(a) * out, 5 + Math.random() * 4, Math.sin(a) * out,
+      0.3 + Math.random() * 0.5, 0.2, 1, 1.6 + Math.random() * 1.6, 1.2 + Math.random() * 1.4, 1.8, -1.0);
+  }
+  ocean.waveImpulse(p.x, p.z, 0.02);
+}
 function updateBreach(dt) {
   const step = breach.playing ? dt * +$('o-rate').value : 0;
   if (breach.playing) {
@@ -591,6 +608,14 @@ function updateBreach(dt) {
   }
   model.updateMatrixWorld(true);
   if (breachAction.time < lastTime) ocean.resetTracking();      // 循环回到开头：不要把瞬移当成出入水
+  // 睡眠：漂在海面随浪起伏、换气时头部进出水面，都不溅水花；换气抬头时从喷气孔喷一口气
+  if (breach.name === 'log') {
+    if (breach.playing && lastTime < LOG_BLOW && breachAction.time >= LOG_BLOW) blow();
+    lastTime = breachAction.time;
+    ocean.resetTracking();
+    ocean.update(dt * +$('o-rate').value);
+    return;
+  }
   lastTime = breachAction.time;
   if (breach.playing) {
     trackList ??= tracked();
