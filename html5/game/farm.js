@@ -23,7 +23,7 @@ export const ADULT = STAGES.at(-1).at;
 // 场景：hour 是 env/daylight.js 的当地太阳时（null = 默认下午，'clock' = 跟随手机时间），lamp = 明亮的水下灯光
 export const SCENES = [
   { id: 'day', name: '午后海湾', hour: null, lamp: false, free: true },
-  { id: 'lagoon', name: '碧蓝浅海', hour: null, lamp: true, free: true },
+  { id: 'lagoon', name: '明亮碧海', hour: null, lamp: true, free: true },
   { id: 'dusk', name: '落日高山辉', hour: 18.6, lamp: false, free: false },
   { id: 'night', name: '满月星空', hour: 0, lamp: false, free: false },
   { id: 'clock', name: '随真实时间', hour: 'clock', lamp: false, free: false },
