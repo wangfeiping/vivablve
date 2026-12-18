@@ -1572,10 +1572,19 @@ function pushOutOfWhale(p, margin) {
 // ------------------------------------------------------------ 每帧
 const clock = new THREE.Clock();
 let lastWall = performance.now();
+// 页面真正停过（应用暂停了舞台、页面转到后台，或两帧隔了 RESUME_GAP 秒以上）：下一帧重置出入水跟踪，
+// 免得把这段时间里的瞬移当成出入水。只是帧率低或偶尔卡一下时不重置——跟踪比较的是前后两帧的位置，
+// 帧间隔再长也能发现穿过海面的点；若在这时重置，那一下的水花就整个丢了（模拟器 1.6 帧/秒时跃身完全没有水花）
+const RESUME_GAP = 2;
+let stalled = false;
+addEventListener('visibilitychange', () => { if (document.hidden) stalled = true; });
 renderer.setAnimationLoop(() => {
   const wall = performance.now(), gap = (wall - lastWall) / 1000;
-  if (stage.paused || (stage.fps > 0 && gap * 1000 < 1000 / stage.fps - 3)) return;   // 留 3 毫秒：垂直同步的时刻略有抖动
+  if (stage.paused) { stalled = true; return; }
+  if (stage.fps > 0 && gap * 1000 < 1000 / stage.fps - 3) return;   // 留 3 毫秒：垂直同步的时刻略有抖动
   lastWall = wall;
+  const resumed = stalled || gap > RESUME_GAP;
+  stalled = false;
   const dt = Math.min(clock.getDelta(), 0.1);
   if (model) {
     // 时间轴的动作；捕食时与自由游动按权重混合
@@ -1589,11 +1598,12 @@ renderer.setAnimationLoop(() => {
     if (gap < 0.25 && gap > 0) whaleVel.set(st.x - _prevCom.x, st.y - _prevCom.y, st.z - _prevCom.z).divideScalar(gap);
     else whaleVel.set(0, 0, 0);
     _prevCom.set(st.x, st.y, st.z);
-    // 页面在后台停过（时间跳了一大段）：不要把瞬移当成出入水
-    if (gap > 0.25) ocean.resetTracking();
+    // 页面停过（时间跳了一大段）：不要把瞬移当成出入水
+    if (resumed) ocean.resetTracking();
     trackList.forEach((b, i) => b.getWorldPosition(trackPts[i]));
     headSamples.forEach((h, k) => trackPts[trackList.length + k].copy(h.local).applyMatrix4(h.bone.matrixWorld));
-    ocean.track(trackPts, dt, trackUpper, trackFins);
+    // 跟踪用真实的帧间隔：出入水的速度 = 位移 / 间隔，帧率低时用限制过的 dt 会把速度（水花的量）算大
+    ocean.track(trackPts, resumed ? dt : Math.max(gap, 1e-3), trackUpper, trackFins);
     // 阴影相机跟着鲸鱼
     sun.target.position.set(st.x, 0, st.z);
     sun.position.copy(ocean.state.keyDir).multiplyScalar(60).add(sun.target.position);
