@@ -3,10 +3,10 @@ plugins {
     alias(libs.plugins.kotlin)
 }
 
-fun prop(name: String) = providers.gradleProperty("whale.$name").getOrElse("")
+fun prop(name: String) = providers.gradleProperty("vivablve.$name").getOrElse("")
 
 android {
-    namespace = "com.wangfeiping.whale.commerce"
+    namespace = "com.wangfeiping.vivablve.commerce"
     buildFeatures { buildConfig = true }
     defaultConfig {
         buildConfigField("String", "PLAY_LICENSE_KEY", "\"${prop("playLicenseKey")}\"")

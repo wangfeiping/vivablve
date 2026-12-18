@@ -2,7 +2,7 @@
     <uses-feature android:name="android.software.live_wallpaper" android:required="false" />
     <application>
         <service
-            android:name=".WhaleWallpaperService"
+            android:name=".VivaBlveWallpaperService"
             android:exported="true"
             android:label="@string/wallpaper_name"
             android:permission="android.permission.BIND_WALLPAPER">
@@ -12,7 +12,7 @@
             <meta-data android:name="android.service.wallpaper" android:resource="@xml/wallpaper" />
         </service>
         <service
-            android:name=".WhaleDreamService"
+            android:name=".VivaBlveDreamService"
             android:exported="true"
             android:label="@string/wallpaper_name"
             android:permission="android.permission.BIND_DREAM_SERVICE">

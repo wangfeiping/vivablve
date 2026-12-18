@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin)
 }
 
-android { namespace = "com.wangfeiping.whale.game" }
+android { namespace = "com.wangfeiping.vivablve.game" }
 
 dependencies {
     implementation(project(":core"))

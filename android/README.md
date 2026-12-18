@@ -16,7 +16,7 @@ android/
   game/        游戏系统：GameActivity、存档 FarmStore、game.*
   wallpaper/   壁纸系统：动态壁纸、屏保、录制、导出到相册、设为壁纸，wallpaper.*
   commerce/    商业系统：Google Play 结算、AdMob 激励广告、权益、账本，commerce.*
-  app/         组装三个子系统（WhaleApplication），图标、清单
+  app/         组装三个子系统（VivaBlveApplication），图标、清单
 ```
 
 三个子系统互不依赖，只依赖 `core`；需要协作的地方（例如会员才能录高清）在 `app` 里接上。
@@ -31,7 +31,7 @@ android/
 ### 壁纸系统
 - **实时渲染**：`VirtualStage` 建一个私有虚拟显示屏，把 WebView 画在壁纸的 Surface 上；触摸转发给网页（拖动转镜头、双击放鱼群）。看不见时暂停，省电模式降到 15 帧。
 - **录制的视频**：`SceneRecorder` 把同样的画面画在 MediaRecorder 的输入 Surface 上，录成 H.264 MP4（720p，会员 1080p），壁纸和屏保可以改为循环播放视频，省电。
-- 导出到相册 `Movies/Whale`；设为桌面壁纸走系统的动态壁纸预览；屏保（DreamService）在系统的屏幕保护程序设置里选择。
+- 导出到相册 `Movies/VivaBlve`；设为桌面壁纸走系统的动态壁纸预览；屏保（DreamService）在系统的屏幕保护程序设置里选择。
 
 ### 商业系统
 | 商品 ID | 类型 | 内容 |
@@ -55,15 +55,15 @@ cd android
 ./gradlew assembleRelease          # 未签名，签名见下
 ```
 
-调试版的应用 ID 是 `com.wangfeiping.whale.debug`，商店和广告是模拟的（弹对话框，不扣款），
-可以用 `-Pwhale.simulateCommerce=false` 改用真的 Play 结算和 AdMob。
+调试版的应用 ID 是 `com.wangfeiping.vivablve.debug`，商店和广告是模拟的（弹对话框，不扣款），
+可以用 `-Pvivablve.simulateCommerce=false` 改用真的 Play 结算和 AdMob。
 
 ## 上架前要做的
 
 1. **签名**：生成上传密钥，在 `app/build.gradle.kts` 的 release 里配置 `signingConfig`（密钥文件不要提交）。
-2. **Google Play 控制台**：按上表建商品和订阅；把“许可密钥”填到 `whale.playLicenseKey`（`~/.gradle/gradle.properties`）。
+2. **Google Play 控制台**：按上表建商品和订阅；把“许可密钥”填到 `vivablve.playLicenseKey`（`~/.gradle/gradle.properties`）。
    不填时正式版不开放购买。购买现在在本机核对签名；有服务器后建议改为服务器核实 purchaseToken。
-3. **AdMob**：填 `whale.admobAppId`、`whale.admobRewardedId`，并在 AdMob 里配置隐私与消息（UMP）。不填广告单元则不显示广告入口。
+3. **AdMob**：填 `vivablve.admobAppId`、`vivablve.admobRewardedId`，并在 AdMob 里配置隐私与消息（UMP）。不填广告单元则不显示广告入口。
 4. 隐私政策、数据安全表单（广告 SDK 会收集广告 ID）。
 5. 国内安卓商店没有 Google Play：实现一个新的 `Store` / `RewardedAds`（如华为 IAP、穿山甲），在 `CommerceSystem` 里按渠道选择。
 

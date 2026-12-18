@@ -4,9 +4,9 @@ plugins {
 }
 
 android {
-    namespace = "com.wangfeiping.whale"
+    namespace = "com.wangfeiping.vivablve"
     defaultConfig {
-        applicationId = "com.wangfeiping.whale"
+        applicationId = "com.wangfeiping.vivablve"
         versionCode = 1
         versionName = "0.1.0"
     }

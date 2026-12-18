@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin)
 }
 
-android { namespace = "com.wangfeiping.whale.core" }
+android { namespace = "com.wangfeiping.vivablve.core" }
 
 dependencies {
     api(libs.coroutines)
