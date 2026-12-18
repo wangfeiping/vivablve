@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- 与 html5/whale.html 的鲸鱼按钮相同的图形 -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="54" android:viewportHeight="54">
-    <group android:translateX="11" android:translateY="15.4">
-        <path android:fillColor="#EAF6FF" android:pathData="M2 11C2 7 7 5 13 5.5C19 6 23 8 26 9.5L29 6.5C29.6 6 30.4 6.4 30 7.2L28.4 10L30.6 12.6C31 13.3 30.2 13.8 29.6 13.3L26.6 11.2C23 13 18 14.6 12 14.4L10 17.6C9.6 18.2 8.8 18 8.9 17.3L9.6 14.2C5 13.8 2 13 2 11Z" />
-    </group>
-</vector>
