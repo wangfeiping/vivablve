@@ -309,9 +309,30 @@ print(f'[rig] 实际影响网格的骨骼: {len(used)} / {n_def}；未影响: '
 # ---------------------------------------------------------------- 动作
 import whale_actions  # noqa: E402
 
+
+
+def tail_straighten(names):
+    """每节尾椎把上翘的尾巴放直所需的转角（绕 X 轴，抬尾为正；与 whale.html 的 restTailCurl 相同）"""
+    bl = arm_ob.data.bones
+    P = [bl[n].head_local.copy() for n in names] + [bl[names[-1]].tail_local.copy()]
+    ang = lambda a, b: math.atan2(b.z - a.z, b.y - a.y)            # 朝尾方向的线段相对水平的仰角
+    out = [0.0] * len(names)
+    i3, i14 = names.index('Ca3'), names.index('T14')
+    prev = ang(P[i14], P[i3])
+    for i in range(i3, len(names)):
+        a = ang(P[i], P[i + 1])
+        out[i] = prev - a
+        prev = a
+    return out
+
+
 ctx = {
     'com': spine_pt(frac_y(0.40)),                    # 转动中心：重心附近的脊柱点
     'spine': [d[0] for d in vert_defs],               # C1 … Ca21
+    'straighten': tail_straighten([d[0] for d in vert_defs]),
+    # 胸鳍的长轴方向（静止姿势：肩胛骨末端 → 第三指尖，单位向量；与 whale.html 的 finAxis 相同）
+    'fin_dir': {s: (arm_ob.data.bones[f'digit3_8_{s}'].tail_local - arm_ob.data.bones[f'scapula_{s}'].tail_local).normalized()
+                for s in ('L', 'R')},
     'fin_parts': {s: [n for n, m in META.items() if n.endswith('_' + s) and m['group'] in ('carpus', 'digit')]
                   for s in ('L', 'R')},
 }

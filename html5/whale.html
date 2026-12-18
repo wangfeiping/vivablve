@@ -100,7 +100,9 @@
 //                  每次的出水高度和仰角不同，只有本地时间每天 6:00 那一次按原样（见“每次跃身的高度和仰角”）
 //   c =   5 …  8   落水后继续高频大幅摆尾稳住身体，翻回正面
 //   c =   8 … 30   减速，恢复游弋
-//   其余时间       海面下 3.5–12.5 米普通游弋（缓慢地上浮、下潜），沿一条闭合的 8 字形航线
+//   其余时间       海面下 3.5–12.5 米普通游弋（缓慢地上浮、下潜），沿一条闭合的 8 字形航线；
+//                  每个周期在几段直道上随机插入“侧身急转”：侧翻、扬起胸鳍，绕一圈后翻回正面接着游（见“侧身急转”）；
+//                  还随机插入 1–3 次“翻身”：沿直线游，同时以身体为轴翻转一圈（见“翻身”）
 // 所有量（位置、朝向、深度、摆尾幅度和频率、胸鳍）都是带连续切线的样条，周期首尾也连续，
 // 摆尾相位按频率积分得到，所以动作之间没有切换，只有连续的过渡。
 // 游弋时尾巴放直、上下对称摆动；转弯、上浮 / 下潜时尾部和胸鳍有各自的动作（见 poseWhale）。
@@ -454,8 +456,128 @@ function breachVariant(t = Date.now() / 1000) {
   return Object.assign(breachVar, v);
 }
 
+// ------------------------------------------------------------ 侧身急转
+// 与 tools/whale_actions.py 的 turn 动作相同（TURN_* 的数值、包络、轨迹的公式两边一致，whale-rig.html 里可以预览）：
+// 在海面下侧翻约 85°（背朝弯道中心）、外侧胸鳍高高扬起，身体朝背侧弯，水平绕一圈（半径约 6 米），再翻回正面。
+// 轨迹 = 航线上原来的位置 + 偏移（前进 R·sinθ，侧向 R·(1 - cosθ)），θ 按 smootherstep 从 0 升到 2π：
+// 首尾的偏移、速度变化、转向都是 0，急转结束时正好回到航线上原来的位置，前后的动作照样连续。
+// 只放在游弋段的直道上（航线不转弯，前后各留 3 秒），而且重心一直在 6.5 米以下（侧翻时扬起的胸鳍不出水）。
+// 每个周期由跃身的 UTC 时刻得到随机数（同一时刻各处一样）：每段可用的直道一半的机会插入一次，
+// 位置和转向（左 / 右）也随机；一段也没抽中时至少放一次。
+const TURN = { T: 18, R: 6, ROLL: 85 * deg, FIN_UP: 0.75, FIN_DOWN: 0.2, FOLD: 0.2 };
+const smootherstep = (x) => { x = THREE.MathUtils.clamp(x, 0, 1); return x * x * x * (x * (6 * x - 15) + 10); };
+const turnEnv = (u) => smooth(u, 0, 0.3) * (1 - smooth(u, 0.7, 1));   // 侧翻、胸鳍的包络（先侧翻再转向，转完再翻回）
+const _tc = { fwd: 0, lat: 0, phi: 0, speed: 0 };
+// 急转进度 u 时的前进偏移、侧向偏移、相对航向 phi（0 … 2π，朝侧向为正）、合速度；v = 航线上的速度
+function turnCurve(u, v, out = _tc) {
+  const th = 2 * Math.PI * smootherstep(u), uc = THREE.MathUtils.clamp(u, 0, 1);
+  const dth = 2 * Math.PI * 30 * uc * uc * (1 - uc) ** 2 / TURN.T;
+  const vf = v + TURN.R * dth * Math.cos(th), vl = TURN.R * dth * Math.sin(th);
+  let phi = Math.atan2(vl, vf);
+  if (th > Math.PI && phi <= 0) phi += 2 * Math.PI;                    // 转过半圈以后接着往上数（末尾 sin 2π 是 -0，也算）
+  out.fwd = TURN.R * Math.sin(th); out.lat = TURN.R * (1 - Math.cos(th)); out.phi = phi; out.speed = Math.hypot(vf, vl);
+  return out;
+}
+// 急转时游得快，摆尾幅度按速度比的 1.5 次方加大，平滑地封顶在 0.05（与 whale_actions.py 的 turn_amp 相同）
+const turnAmp = (amp, ratio) => amp + (0.05 - amp) * Math.tanh(amp * (ratio ** 1.5 - 1) / (0.05 - amp));
+// 可以开始急转的时段（周期时间），每段直道一个 [最早, 最晚]
+const TURN_SLOTS = (() => {
+  const r = {}, ok = (c) => {
+    for (let t = c - 3; t <= c + TURN.T + 3; t += 0.5) {
+      if (Math.abs(ROUTE.at(TL.s(t), r).kappa) > 1e-6 || TL.z(t) > -6.5) return false;
+    }
+    return true;
+  };
+  const slots = [];
+  let a = null;
+  for (let c = 36; c <= 540 - TURN.T; c += 0.5) {
+    if (ok(c)) { a ??= c; } else if (a !== null) { slots.push([a, c - 0.5]); a = null; }
+  }
+  if (a !== null) slots.push([a, 540 - TURN.T]);
+  return slots;
+})();
+const turnPlan = { n: NaN, list: [] };
+// 周期 n 的急转：[[开始的周期时间, 转向 +1 = 朝左（航向增大）/ -1], ...]
+function turnsOf(n) {
+  if (turnPlan.n === n) return turnPlan.list;
+  const list = [];
+  TURN_SLOTS.forEach(([a, b], k) => { if (hash01(n, 10 + k) < 0.5) list.push([a + (b - a) * hash01(n, 30 + k), hash01(n, 50 + k) < 0.5 ? 1 : -1]); });
+  if (!list.length && TURN_SLOTS.length) {
+    const k = Math.min(TURN_SLOTS.length - 1, Math.floor(hash01(n, 70) * TURN_SLOTS.length)), [a, b] = TURN_SLOTS[k];
+    list.push([a + (b - a) * hash01(n, 30 + k), hash01(n, 50 + k) < 0.5 ? 1 : -1]);
+  }
+  turnPlan.n = n; turnPlan.list = list;
+  return list;
+}
+// 周期时间 c（已 wrapC）正在进行的急转：{ u: 进度 0–1, side }；没有时为 null。周期按现在的时刻取
+const _turn = { u: 0, side: 1 };
+function turnAt(c) {
+  const n = Math.floor((Date.now() / 1000 - C0) / PERIOD);
+  for (const [c0, side] of turnsOf(n)) {
+    if (c > c0 && c < c0 + TURN.T) { _turn.u = (c - c0) / TURN.T; _turn.side = side; return _turn; }
+  }
+  return null;
+}
+
+// ------------------------------------------------------------ 翻身
+// 与 tools/whale_actions.py 的 roll 动作相同（ROLL_* 的数值、包络两边一致，whale-rig.html 里可以预览）：
+// 沿航线照常向前游，同时以身体为轴整个翻转一圈（360°），中途腹部朝上；摆尾放轻，滑行着翻过去。胸鳍：
+//   先朝上翻起的一侧的胸鳍几乎垂直于身体伸出（微微向后顺着身体，远端带一点自然的弧度），像舵一样控制翻转的方向；
+//   另一侧的胸鳍收拢、几乎贴着身体向后，不停地沿体侧滑动并随之扭转（像划桨），提供翻转身体的力量。
+// 胸鳍先就位（约 1.4 秒），身体再翻；翻转角按 smootherstep 从 0 升到 360°，首尾的角速度为 0；
+// 翻完姿势和开始时一样，胸鳍再回到游弋的位置，前后的游动无缝衔接。
+// 放在游弋段里重心一直在 6.5 米以下的时候（翻到侧面时伸展的胸鳍不出水），不和侧身急转重叠（前后至少隔 4 秒）。
+// 每个周期由跃身的 UTC 时刻得到随机数（同一时刻各处一样）：1–3 次，时刻和先向哪一侧翻也随机。
+// 胸鳍指向：左鳍的方向（+X 向外，+Y 向上，+Z 向头），右鳍 X 取反
+const ROLL = { T: 12, SPIN: [0.12, 0.92], FOLD: 0.15, STROKE: 0.4,
+  FIN_LEAD: new THREE.Vector3(0.2, -0.95, -0.2).normalize(),          // 掌舵：几乎垂直于身体朝下，微微向后顺着身体
+  LEAD_BEND: new THREE.Vector3(-0.4, 0, -0.9).normalize(), LEAD_CURL: 0.35,   // 掌舵的胸鳍远端向后、向身体弯（每节 LEAD_CURL / 6）
+  FIN_PADDLE: new THREE.Vector3(0.24, -0.3, -0.92).normalize(),       // 贴着身体向后
+  LEAD_TWIST: 0.3, SCULL_F: 0.7, SCULL_SWEEP: 0.35, SCULL_TWIST: 0.45 };
+const rollEnv = (u) => smooth(u, 0, 0.12) * (1 - smooth(u, 0.88, 1));   // 胸鳍就位、摆尾放轻的包络
+const rollAngle = (u) => 2 * Math.PI * smootherstep((u - ROLL.SPIN[0]) / (ROLL.SPIN[1] - ROLL.SPIN[0]));   // 翻转角 0 → 2π
+// 可以开始翻身的时段（周期时间）
+const ROLL_SLOTS = (() => {
+  const ok = (c) => { for (let t = c - 2; t <= c + ROLL.T + 2; t += 0.5) if (TL.z(t) > -6.5) return false; return true; };
+  const slots = [];
+  let a = null;
+  for (let c = 36; c <= 540 - ROLL.T; c += 0.5) {
+    if (ok(c)) { a ??= c; } else if (a !== null) { slots.push([a, c - 0.5]); a = null; }
+  }
+  if (a !== null) slots.push([a, 540 - ROLL.T]);
+  return slots;
+})();
+const rollPlan = { n: NaN, list: [] };
+// 周期 n 的翻身：[[开始的周期时间, +1 = 先向左侧翻（左侧朝下）/ -1], ...]
+function rollsOf(n) {
+  if (rollPlan.n === n) return rollPlan.list;
+  const list = [], turns = turnsOf(n), want = 1 + Math.floor(hash01(n, 100) * 3);
+  const total = ROLL_SLOTS.reduce((a, [x, y]) => a + y - x, 0);
+  for (let k = 0; k < 12 && list.length < want && total > 0; k++) {
+    let d = hash01(n, 110 + k) * total, c = ROLL_SLOTS[ROLL_SLOTS.length - 1][1];
+    for (const [x, y] of ROLL_SLOTS) { if (d <= y - x) { c = x + d; break; } d -= y - x; }
+    const clash = turns.some(([t0]) => c < t0 + TURN.T + 4 && c + ROLL.T + 4 > t0) ||
+      list.some(([r0]) => Math.abs(c - r0) < ROLL.T + 20);
+    if (!clash) list.push([c, hash01(n, 130 + k) < 0.5 ? 1 : -1]);
+  }
+  list.sort((a, b) => a[0] - b[0]);
+  rollPlan.n = n; rollPlan.list = list;
+  return list;
+}
+// 周期时间 c（已 wrapC）正在进行的翻身：{ u: 进度 0–1, side }；没有时为 null
+const _roll = { u: 0, side: 1 };
+function rollAt(c) {
+  const n = Math.floor((Date.now() / 1000 - C0) / PERIOD);
+  for (const [c0, side] of rollsOf(n)) {
+    if (c > c0 && c < c0 + ROLL.T) { _roll.u = (c - c0) / ROLL.T; _roll.side = side; return _roll; }
+  }
+  return null;
+}
+// 从 c 起 span 秒内没有急转、翻身（捕食离开 / 回到航线时避开）
+const turnFree = (c, span) => { for (let t = 0; t <= span; t += 1) { const cc = wrapC(c + t); if (turnAt(cc) || rollAt(cc)) return false; } return true; };
+
 // 周期时间 c 时的全部状态
-const _r = {};
+const _r = {}, _tc2 = {}, _tc3 = {};
 function bodyState(c, out) {
   c = wrapC(c);
   const h = 0.05;
@@ -467,10 +589,29 @@ function bodyState(c, out) {
   //   bendV  沿上下方向的路径弯曲（弧度/米，向上拉起为正）：身体顺着路径弯，尾部弯向弯曲中心
   //   climb  上浮 / 下潜的角度（弧度）
   const clamp = THREE.MathUtils.clamp, k1 = 1 - w;
-  const climb = pathPitch(c), bendV = (pathPitch(c + 0.25) - pathPitch(c - 0.25)) / 0.5 / Math.max(vs, 0.5);
-  out.turn = clamp(-_r.kappa * 14, -1, 1) * k1;
-  out.bendV = bendV * k1;
+  // 侧身急转：位置加上绕圈的偏移，航向、转弯、速度按实际的轨迹算；侧翻后水平的转弯落在背腹方向，
+  // 身体朝背侧弯（尾巴“上翘”= 弯向弯道中心），左右弯和摆尾平面的倾斜随侧翻减小
+  const tn = w === 0 ? turnAt(c) : null;
+  let x = _r.x, z = _r.z, yaw = _r.yaw, yawRate = vs * _r.kappa, speed = vs, env = 0, rollT = 0, bendT = 0;
+  if (tn) {
+    const h2 = 0.02, side = tn.side, tc = turnCurve(tn.u, vs);
+    const dphi = (turnCurve(tn.u + h2 / TURN.T, vs, _tc2).phi - turnCurve(tn.u - h2 / TURN.T, vs, _tc3).phi) / (2 * h2);
+    const fx = Math.sin(_r.yaw), fz = Math.cos(_r.yaw);           // 前方；左方 = (fz, -fx)
+    x += tc.fwd * fx + side * tc.lat * fz;
+    z += tc.fwd * fz - side * tc.lat * fx;
+    yaw += side * tc.phi;
+    yawRate += side * dphi;
+    speed = tc.speed;
+    env = turnEnv(tn.u);
+    rollT = TURN.ROLL * env;
+    bendT = 0.35 * Math.tanh(4 * Math.abs(yawRate / speed) * Math.sin(rollT) / 0.35) / 4;   // 平滑地封顶（poseWhale 里 4·bendV ≤ 0.35）
+  }
+  const climb = tn ? Math.atan2(vz, speed) : pathPitch(c), bendV = (pathPitch(c + 0.25) - pathPitch(c - 0.25)) / 0.5 / Math.max(vs, 0.5);
+  out.turn = clamp(-yawRate / speed * 14, -1, 1) * k1;
+  out.turnH = out.turn * Math.cos(rollT);
+  out.bendV = bendV * k1 + bendT;
   out.climb = climb * k1;
+  out.turnFin = env; out.turnSide = tn ? tn.side : 0;
   // 近海面时鲸鱼略有正浮力：下潜要一直用力摆尾，上浮可以少摆、多滑行（冲刺段除外）
   const buoy = clamp(-climb / (8 * deg), -1, 1) * k1 * (1 - burst(c));
   out.strokeK = buoy > 0 ? 1 + 0.3 * buoy : 1 + 0.4 * buoy;
@@ -478,18 +619,24 @@ function bodyState(c, out) {
   const pitchAuto = climb / deg;
   const swimK = (1 - w) * amp / 0.022;
   out.c = c;
-  out.x = _r.x; out.z = _r.z; out.yaw = _r.yaw;
+  out.x = x; out.z = z; out.yaw = yaw;
   const bv = breachVariant();
   out.y = TL.z(c) - bv.D * liftBump(c) + 0.035 * swimK * Math.sin(phase - 1.0);
   const pitchKey = TL.pitchKey(c) + bv.dA * pitchBump(c);
   out.pitch = (pitchAuto + (pitchKey - pitchAuto) * w + 0.7 * swimK * Math.cos(phase - 1.0)) * deg;
   // 翻滚：跃身的翻身 + 转弯时向内侧倾斜
-  out.bank = THREE.MathUtils.clamp(-2.3 * vs * _r.kappa, -0.35, 0.35) * (1 - w);
-  out.roll = -TL.roll(c) * deg + out.bank;
-  out.vs = vs; out.yawRate = vs * _r.kappa;
-  out.phase = phase; out.halfPhase = TL.halfPhase(c); out.amp = amp; out.arch = TL.arch(c);
+  // 急转时：向左转（side = 1，航向增大）左侧朝下，与转弯的倾斜同向；转弯的倾斜随侧翻让位
+  out.bank = THREE.MathUtils.clamp(-2.3 * yawRate, -0.35, 0.35) * (1 - w) * (1 - env);
+  // 翻身：绕体轴转一整圈（side = 1 时左侧先朝下，与急转的侧翻方向约定相同）
+  const rl = w === 0 && !tn ? rollAt(c) : null, envR = rl ? rollEnv(rl.u) : 0;
+  out.roll = -TL.roll(c) * deg + out.bank - (tn ? tn.side * rollT : 0) - (rl ? rl.side * rollAngle(rl.u) : 0);
+  out.rollFin = envR; out.rollSide = rl ? rl.side : 0;
+  out.scull = 2 * Math.PI * ROLL.SCULL_F * c;                       // 划水的相位
+  out.vs = speed; out.yawRate = yawRate;
+  // 急转时游得快（合速度最多约 2 倍）：摆尾加大（频率不变，摆尾相位仍按时间轴）
+  out.phase = phase; out.halfPhase = TL.halfPhase(c); out.amp = tn ? turnAmp(amp, speed / vs) : amp * (1 - ROLL.STROKE * envR); out.arch = TL.arch(c);
   out.flap = 0.12 * Math.sin(2 * Math.PI * 1.2 * c) * smooth(c, 2.2, 2.6) * (1 - smooth(c, 4.0, 4.4));
-  out.fin = TL.fin(c); out.fold = TL.fold(c); out.w = w;
+  out.fin = TL.fin(c); out.fold = TL.fold(c) + TURN.FOLD * env + ROLL.FOLD * envR; out.w = w;
   // 跃身前的冲刺：胸鳍随尾鳍划水，频率是摆尾的一半（胸鳍相位 = 摆尾相位 / 2）：
   // 尾鳍完整摆一次，胸鳍抬起；再摆一次，胸鳍划下。c = 0 时胸鳍在最低处
   out.finEnv = smooth(c, -12, -8) * (1 - smooth(c, 1.0, 2.0));
@@ -659,7 +806,7 @@ function restTailCurl() {
 // ------------------------------------------------------------ 姿势
 // 骨骼绕“静止姿势下的世界轴”旋转（与 whale_actions.py 相同）：脊柱上下摆 = X 轴，胸鳍 = 体轴（Z）
 const AX_X = new THREE.Vector3(1, 0, 0), AX_Y = new THREE.Vector3(0, 1, 0), AX_Z = new THREE.Vector3(0, 0, 1);
-const _strokeAx = new THREE.Vector3();
+const _strokeAx = new THREE.Vector3(), _rf = new THREE.Vector3(), _ra = new THREE.Vector3(), _rb = new THREE.Vector3(), curlAx = new THREE.Vector3();
 const TAIL_GAIN = 1.24;     // 游弋时摆尾幅度的放大倍数：尾尖上下各约 1.35 米（体长 13.6 米的 20% 峰峰值）
 let maneuverSum = 1;        // 机动弯曲在脊柱上的分配权重之和
 let twistSum = 1;           // 转弯时尾鳍附加翻转的分配权重之和
@@ -689,8 +836,9 @@ function poseWhale(st) {
   //   下潜时摆尾更用力，上浮时摆得少、多滑行（strokeK）
   const n = spine.length, k1 = 1 - st.w;
   const wave = st.amp * (1 + (TAIL_GAIN - 1) * k1) * st.strokeK;
-  const bendV = THREE.MathUtils.clamp(4 * st.bendV, -0.35, 0.35), bendH = -0.2 * st.turn, twist = 0.25 * st.bank;
-  _strokeAx.set(Math.cos(0.35 * st.turn), Math.sin(0.35 * st.turn), 0);
+  //   侧身急转：侧翻后转弯落在背腹方向（bodyState 已把它算进 bendV），左右弯和摆尾平面的倾斜按 turnH 减小
+  const bendV = THREE.MathUtils.clamp(4 * st.bendV, -0.35, 0.35), bendH = -0.2 * st.turnH, twist = 0.25 * st.bank;
+  _strokeAx.set(Math.cos(0.35 * st.turnH), Math.sin(0.35 * st.turnH), 0);
   spine.forEach((b, i) => {
     const u = i / (n - 1), m = smooth(u, 0.35, 0.8) / maneuverSum;
     rot(b, AX_X, (b.userData.straighten || 0) * k1 + 0.012 * st.arch * smooth(u, 0.25, 0.9) + bendV * m);
@@ -711,11 +859,37 @@ function poseWhale(st) {
   for (const [s, sg] of [['L', 1], ['R', -1]]) {
     const outer = sg * st.turn;                      // 右转（turn > 0）时左鳍（L）在外侧
     const edgeUp = 0.3 * pitchCmd + 0.22 * outer;    // 前缘上仰的角度
-    const turnStroke = outer > 0 ? TURN_FIN_STROKE * outer * finBeat : TURN_FIN_STROKE / 2 * -outer * finBeatHalf;
+    // 侧身急转：外侧（翻身后在上方）胸鳍高高扬起、不再划水，内侧放低（与 whale_actions.py 的 turn 相同）
+    const turnStroke = (outer > 0 ? TURN_FIN_STROKE * outer * finBeat : TURN_FIN_STROKE / 2 * -outer * finBeatHalf) * (1 - st.turnFin);
+    const turnLift = st.turnFin * (sg === -st.turnSide ? TURN.FIN_UP : -TURN.FIN_DOWN);   // 向左转（turnSide = 1）时右鳍在外侧
     // 先绕鳍的长轴扭转（迎角），再整体抬起 / 放下；左右镜像：右鳍绕镜像轴、角度取反
-    rot(byName[`humerus_${s}`], finAxis[s], sg > 0 ? -edgeUp : edgeUp);
-    rot(byName[`humerus_${s}`], AX_Z, sg * (spread + 0.22 * outer + 0.12 * effort + turnStroke));
-    for (const b of finParts[s]) rot(b, AX_Z, sg * st.fold / 6);
+    // 翻身时这些动作让位给翻身的胸鳍姿势（rollFin）
+    const hum = byName[`humerus_${s}`], kR = 1 - st.rollFin;
+    let curl = 0;
+    rot(hum, finAxis[s], (sg > 0 ? -edgeUp : edgeUp) * kR);
+    rot(hum, AX_Z, sg * (spread + 0.22 * outer + 0.12 * effort + turnStroke + turnLift) * kR);
+    // 翻身（与 whale_actions.py 的 roll 相同）：从静止的方向转到目标方向（翻身一侧横在胸前，另一侧贴着身体），
+    // 横在胸前的前缘上仰；另一侧贴着体侧滑动（绕横轴）并随之扭转（绕鳍的长轴，超前 90°），像划桨
+    if (st.rollFin > 0 && hum) {
+      const lead = sg === -st.rollSide;              // 向左翻（rollSide = 1，左侧先朝下）时右鳍横在胸前
+      _rf.copy(lead ? ROLL.FIN_LEAD : ROLL.FIN_PADDLE); _rf.x *= sg;
+      _ra.crossVectors(finAxis[s], _rf);
+      const swing = st.rollFin * Math.acos(THREE.MathUtils.clamp(finAxis[s].dot(_rf), -1, 1));
+      if (_ra.lengthSq() > 1e-12) rot(hum, _ra.normalize(), swing);
+      if (lead) {
+        rot(hum, _rf, sg * ROLL.LEAD_TWIST * st.rollFin);
+        // 自然的弧度：远端（腕骨、指骨）向后、向身体弯。弯曲轴在世界里 = 鳍的方向 × 弯曲方向，
+        // 指骨的转轴按静止姿势给出，所以换回肱骨转动之前的方向（忽略很小的扭转）
+        _rb.copy(ROLL.LEAD_BEND); _rb.x *= sg;
+        curlAx.crossVectors(_rf, _rb).normalize().applyQuaternion(_iq.setFromAxisAngle(_ra, -swing));
+        curl = ROLL.LEAD_CURL * st.rollFin;
+      }
+      else {
+        rot(hum, AX_X, ROLL.SCULL_SWEEP * st.rollFin * Math.sin(st.scull));   // 绕横轴：鳍尖沿体侧上下滑动（左右镜像角度相同）
+        rot(hum, _rf, sg * ROLL.SCULL_TWIST * st.rollFin * Math.cos(st.scull));
+      }
+    }
+    for (const b of finParts[s]) { rot(b, AX_Z, sg * st.fold / 6); if (curl) rot(b, curlAx, curl / 6); }
   }
   // 张嘴：两块下颌骨绕横轴向下转；喉囊用形变目标
   const jawA = JAW_MAX * smooth(mouth.jaw, 0, 1);
@@ -1196,6 +1370,7 @@ function dynState(c, out) {
   out.bank = clamp(-2.3 * dyn.yawRate, -0.35, 0.35);
   out.roll = out.bank;
   out.turn = clamp(-dyn.yawRate / Math.max(dyn.speed, 0.5) * 14, -1, 1);
+  out.turnH = out.turn; out.turnFin = 0; out.turnSide = 0; out.rollFin = 0; out.rollSide = 0; out.scull = 0;
   out.bendV = dyn.bendV; out.climb = climb; out.strokeK = buoy > 0 ? 1 + 0.3 * buoy : 1 + 0.4 * buoy;
   out.vs = dyn.speed; out.yawRate = dyn.yawRate;
   out.phase = dyn.phase; out.halfPhase = dyn.half; out.amp = dyn.amp;
@@ -1302,7 +1477,7 @@ function updateHunt(dt, c) {
         break;
       }
       // 鱼群到了、鲸鱼不在跃身前后：离开航线
-      if (!school.travel && tl.w === 0 && breachFree(c, HUNT.fadeIn + 2)) {
+      if (!school.travel && tl.w === 0 && breachFree(c, HUNT.fadeIn + 2) && turnFree(c, HUNT.fadeIn + 2)) {
         takeOver(tl);
         hunt.side = Math.sign(_tp.subVectors(dyn.pos, target).dot(hunt.axis)) || 1;
         setHuntMode('approach');
@@ -1357,7 +1532,8 @@ function updateHunt(dt, c) {
         const cp = Math.cos(tl.climb);
         _tq.set(Math.sin(tl.yaw) * cp, Math.sin(tl.climb), Math.cos(tl.yaw) * cp);
         const aligned = dyn.heading.angleTo(_tq) < 25 * deg;
-        if ((near && aligned && breachFree(c, HUNT.fadeOut + 2)) || (hunt.t > 240 && breachFree(c, HUNT.fadeOut + 2))) setHuntMode('rejoin');
+        const free = breachFree(c, HUNT.fadeOut + 2) && turnFree(c, HUNT.fadeOut + 2);
+        if ((near && aligned && free) || (hunt.t > 240 && free)) setHuntMode('rejoin');
       }
       break;
     }
@@ -1633,7 +1809,7 @@ renderer.setAnimationLoop(() => {
 
 // 供调试：在控制台用 whale.bodyState(c, {}) 查看周期时间 c 的状态
 window.whale = { get bones() { return bones; }, get byName() { return byName; }, bodyState, TL, ROUTE, nowCycle, ocean, camera, controls, THREE,
-  breachVariant, breachHeights,
+  breachVariant, breachHeights, TURN, TURN_SLOTS, turnsOf, turnAt, ROLL, ROLL_SLOTS, rollsOf, rollAt,
   get breachTime() { return breachTime; },
   setBreachTime(min) { if (Number.isInteger(min) && min >= 0 && min < 1440) breachTime = min; },
   stage, hunt, dyn, mouth, startHunt, follow, track, setTrack, setBodyScale(k) { bodyScale = k; }, setLamp(on) { if (lamp.on !== on) $('lamp').click(); },

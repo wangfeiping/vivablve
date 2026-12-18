@@ -18,6 +18,7 @@ from mathutils import Matrix, Quaternion, Vector
 FPS = 30
 AX_X = Vector((1, 0, 0))   # 横轴：脊柱上下弯
 AX_Y = Vector((0, 1, 0))   # 体轴：胸鳍张开、翻滚
+AX_Z = Vector((0, 0, 1))   # 竖轴：脊柱左右弯
 
 
 def hermite(keys, t):
@@ -104,8 +105,191 @@ def breach(t, ctx):
     return body, rots
 
 
+# ---------------------------------------------------------------- 侧身急转（turn）
+# 照实拍（海面下仰拍的座头鲸）：侧翻约 85°、外侧胸鳍高高扬起，身体朝背侧弯，在水平面里绕一圈（半径约 6 米），
+# 再翻回正面，沿原来的方向接着游。绕圈的轨迹 = 原来的直线 + 偏移（前进 R·sinθ，侧向 R·(1 - cosθ)），
+# θ 按 smootherstep 从 0 升到 2π：首尾的偏移、速度变化、转向都是 0，所以前后和直线游动无缝衔接。
+# whale.html 在游弋的直道上随机插入同样的动作（TURN_* 的数值、包络两边相同）。
+# 时间轴（秒）：0–2 直游；2–20 急转（约 2–7.4 侧翻、7.4–14.6 侧着绕圈、14.6–20 翻回）；20–22 直游
+TURN_LEAD = 2.0          # 急转前后各直游的时间
+TURN_T = 18.0            # 急转的时长
+TURN_LEN = TURN_T + 2 * TURN_LEAD
+TURN_R = 6.0             # 绕圈半径（米）
+TURN_ROLL = 85.0         # 最大侧翻角（度）
+TURN_FIN_UP = 0.75       # 外侧（上方）胸鳍额外抬起（弧度）
+TURN_FIN_DOWN = 0.2      # 内侧胸鳍额外放低
+TURN_FOLD = 0.2          # 胸鳍整体弯曲
+TURN_V = 1.9             # 原来的游速（米/秒，约等于 whale.html 的游弋速度）
+TURN_DEPTH = -7.0        # 重心深度
+TURN_SIDE = 1            # +1 = 向左转（朝 +X），-1 = 向右转
+TAIL_GAIN = 1.24         # 游弋时摆尾幅度的放大倍数（与 whale.html 相同）
+
+
+def smootherstep(x):
+    x = min(1.0, max(0.0, x))
+    return x * x * x * (x * (6 * x - 15) + 10)
+
+
+def turn_env(u):
+    """侧翻、胸鳍的包络：先侧翻再转向，转完再翻回（u = 急转进度 0–1）"""
+    return smoothstep(0, 0.3, u) * (1 - smoothstep(0.7, 1, u))
+
+
+def turn_curve(u, v, R=TURN_R, T=TURN_T):
+    """急转进度 u 时：(前进偏移, 侧向偏移, 相对航向 φ[0–2π，朝侧向为正], 合速度)；v = 原来的游速"""
+    th = 2 * math.pi * smootherstep(u)
+    uc = min(1.0, max(0.0, u))
+    dth = 2 * math.pi * 30 * uc * uc * (1 - uc) ** 2 / T          # dθ/dt
+    vf, vl = v + R * dth * math.cos(th), R * dth * math.sin(th)
+    phi = math.atan2(vl, vf)
+    if th > math.pi and phi <= 0:                                # 转过半圈以后接着往上数（末尾 sin 2π 是 -0，也算）
+        phi += 2 * math.pi
+    return R * math.sin(th), R * (1 - math.cos(th)), phi, math.hypot(vf, vl)
+
+
+def turn_amp(amp, ratio):
+    """游得快时摆尾幅度按速度比的 1.5 次方加大，平滑地封顶在 0.05"""
+    return amp + (0.05 - amp) * math.tanh(amp * (ratio ** 1.5 - 1) / (0.05 - amp))
+
+
+def turn(t, ctx):
+    """返回 (身体整体变换 4x4, {骨骼名: [(世界轴, 角度), ...]})"""
+    side, v = TURN_SIDE, TURN_V
+    u = (t - TURN_LEAD) / TURN_T
+    fwd, lat, phi, speed = turn_curve(u, v)
+    h = 0.02
+    dphi = (turn_curve(u + h / TURN_T, v)[2] - turn_curve(u - h / TURN_T, v)[2]) / (2 * h)
+    env = turn_env(u)
+    yaw_rate = side * dphi
+    kappa = yaw_rate / speed                                     # 水平曲率（朝 +X 转为正）
+    roll = math.radians(TURN_ROLL) * env                          # 朝弯道内侧侧翻（背朝弯道中心）
+    # 原来的直线朝 -Y，镜头取景时让绕圈落在原点附近
+    pos = Vector((-side * TURN_R + side * lat, v * (TURN_LEAD + TURN_T / 2 - t) - fwd, TURN_DEPTH))
+    body = (Matrix.Translation(pos)
+            @ Matrix.Rotation(side * phi, 4, 'Z')               # 航向：绕竖直轴，正角 = 朝 +X 转
+            @ Matrix.Rotation(side * roll, 4, 'Y')              # 向左转（side = 1）时左侧（+X）朝下
+            @ Matrix.Translation(-ctx['com']))
+    # 脊柱：游弋时尾巴放直（与 whale.html 的 restTailCurl 相同）、上下摆尾（游得快时摆得大）；
+    # 侧翻后水平的转弯落在背腹方向：身体朝背侧弯（尾巴“上翘”= 弯向弯道中心），其余的转弯仍是左右弯
+    spine = ctx['spine']
+    n = len(spine)
+    amp = turn_amp(0.022, speed / v) * TAIL_GAIN
+    turn_k = max(-1.0, min(1.0, -kappa * 14))                    # +1 = 右转（与 whale.html 的 turn 相同）
+    bend_v = 0.35 * math.tanh(4 * abs(kappa) * math.sin(roll) / 0.35)     # 平滑地封顶在 0.35
+    bend_h = -0.2 * turn_k * math.cos(roll)
+    msum = sum(smoothstep(0.35, 0.8, i / (n - 1)) for i in range(n))
+    phase = 2 * math.pi * 0.3 * t
+    rots = {}
+    for i, name in enumerate(spine):
+        w = i / (n - 1)
+        m = smoothstep(0.35, 0.8, w) / msum
+        stroke = amp * smoothstep(0.3, 0.75, w) * math.sin(phase - 4.2 * w)
+        rots[name] = [(AX_X, ctx['straighten'][i] + bend_v * m + stroke), (AX_Z, bend_h * m)]
+    # 胸鳍：外侧（翻身后在上方）抬起、伸展，内侧放低；整体弯曲一点
+    fold = TURN_FOLD * env
+    for s, sg in (('L', -1), ('R', 1)):                          # 左鳍（+X）绕 Y 转负角 = 抬起
+        outer = -sg * turn_k                                     # 右转时左鳍在外侧（与 whale.html 相同）
+        extra = env * (TURN_FIN_UP if sg == side else -TURN_FIN_DOWN)    # 向左转时右鳍（R）在外侧
+        spread = -0.1 + 0.22 * outer + 0.12 * abs(turn_k) + extra
+        rots[f'humerus_{s}'] = [(AX_Y, sg * spread)]
+        for name in ctx['fin_parts'][s]:
+            rots[name] = [(AX_Y, sg * fold / 6)]
+    return body, rots
+
+
+# ---------------------------------------------------------------- 翻身（roll）
+# 照实拍：沿直线照常向前游，同时以身体为轴整个翻转一圈（360°），中途腹部朝上。胸鳍：
+#   先朝上翻起的一侧的胸鳍几乎垂直于身体伸出（微微向后顺着身体，远端带一点自然的弧度），像舵一样控制翻转的方向；
+#   另一侧的胸鳍收拢、几乎贴着身体向后，不停地沿体侧滑动并随之扭转（像划桨），提供翻转身体的力量。
+# 胸鳍先就位（约 1.4 秒），身体再翻；翻转角按 smootherstep 从 0 升到 360°，首尾的角速度为 0；
+# 翻完姿势和开始时一样，胸鳍再回到游弋的位置，前后的游动无缝衔接。摆尾放轻一些，滑行着翻。
+# whale.html 在游弋时随机插入同样的动作（ROLL_* 的数值、包络、胸鳍的方向两边相同）。
+# 时间轴（秒）：0–2 直游；2–14 翻身（约 3.4–13 身体转一圈）；14–16 直游
+ROLL_LEAD = 2.0          # 翻身前后各直游的时间
+ROLL_T = 12.0            # 翻身的时长（含胸鳍就位、收回）
+ROLL_LEN = ROLL_T + 2 * ROLL_LEAD
+ROLL_SPIN = (0.12, 0.92)  # 身体翻转所占的进度区间
+# 胸鳍指向（glTF 坐标、左鳍：+X 向外，+Y 向上，+Z 向头；右鳍 X 取反）。静止时约为 (0.78, -0.53, -0.33)
+ROLL_FIN_LEAD = (0.2, -0.95, -0.2)      # 掌舵：几乎垂直于身体朝下，微微向后顺着身体
+ROLL_LEAD_BEND = (-0.4, 0.0, -0.9)      # 掌舵的胸鳍远端向后、向身体弯
+ROLL_LEAD_CURL = 0.35                   # 弯曲（每节 / 6）
+ROLL_FIN_PADDLE = (0.24, -0.3, -0.92)   # 贴着身体向后
+ROLL_LEAD_TWIST = 0.3    # 横在胸前的胸鳍前缘上仰（弧度）
+ROLL_SCULL_F = 0.7       # 划水频率（赫兹）
+ROLL_SCULL_SWEEP = 0.35  # 划水：鳍尖沿体侧上下滑动的幅度（弧度）
+ROLL_SCULL_TWIST = 0.45  # 划水：随之绕鳍的长轴扭转的幅度（弧度，比摆动超前 90°）
+ROLL_FOLD = 0.15         # 胸鳍整体弯曲
+ROLL_STROKE = 0.4        # 摆尾幅度减小的比例（滑行着翻）
+ROLL_SIDE = 1            # +1 = 向左侧翻（左侧 +X 先朝下，右鳍横在胸前），-1 = 向右
+
+
+def roll_env(u):
+    """胸鳍就位、摆尾放轻的包络（u = 翻身进度 0–1）"""
+    return smoothstep(0, 0.12, u) * (1 - smoothstep(0.88, 1, u))
+
+
+def roll_angle(u):
+    """翻转角（弧度，0 → 2π）"""
+    return 2 * math.pi * smootherstep((u - ROLL_SPIN[0]) / (ROLL_SPIN[1] - ROLL_SPIN[0]))
+
+
+def gl_to_b(x, y, z):
+    """glTF 坐标（Y 向上、头朝 +Z）换到 Blender 坐标（Z 向上、头朝 -Y）"""
+    return Vector((x, -z, y))
+
+
+def roll(t, ctx):
+    """返回 (身体整体变换 4x4, {骨骼名: [(世界轴, 角度), ...]})"""
+    u = (t - ROLL_LEAD) / ROLL_T
+    env = roll_env(u)
+    pos = Vector((0, TURN_V * (ROLL_LEAD + ROLL_T / 2 - t), TURN_DEPTH))   # 沿 -Y 直游，翻身的中点在原点
+    body = (Matrix.Translation(pos)
+            @ Matrix.Rotation(ROLL_SIDE * roll_angle(u), 4, 'Y')   # 绕体轴翻转（side = 1 时左侧 +X 先朝下）
+            @ Matrix.Translation(-ctx['com']))
+    spine = ctx['spine']
+    n = len(spine)
+    amp = 0.022 * (1 - ROLL_STROKE * env) * TAIL_GAIN
+    phase = 2 * math.pi * 0.3 * t
+    rots = {}
+    for i, name in enumerate(spine):
+        w = i / (n - 1)
+        stroke = amp * smoothstep(0.3, 0.75, w) * math.sin(phase - 4.2 * w)
+        rots[name] = [(AX_X, ctx['straighten'][i] + stroke)]
+    fold = ROLL_FOLD * env
+    scull = 2 * math.pi * ROLL_SCULL_F * t
+    for s, sg in (('L', -1), ('R', 1)):                          # 左鳍（+X）绕 Y 转负角 = 抬起
+        mg = -sg                                                 # whale.html 的左右号（左 = +1）
+        lead = mg == -ROLL_SIDE
+        r0 = ctx['fin_dir'][s]
+        tx, ty, tz = ROLL_FIN_LEAD if lead else ROLL_FIN_PADDLE
+        r1 = gl_to_b(mg * tx, ty, tz).normalized()
+        ax = r0.cross(r1)
+        lst = [(AX_Y, sg * -0.1 * (1 - env))]
+        swing = env * math.acos(max(-1.0, min(1.0, r0.dot(r1))))
+        if ax.length > 1e-6:
+            lst.append((ax.normalized(), swing))
+        curl = None
+        if lead:
+            lst.append((r1, mg * ROLL_LEAD_TWIST * env))
+            # 自然的弧度：弯曲轴（世界）= 鳍的方向 × 弯曲方向，换回肱骨转动之前的方向（与 whale.html 相同）
+            bx, by, bz = ROLL_LEAD_BEND
+            k = r1.cross(gl_to_b(mg * bx, by, bz).normalized()).normalized()
+            if ax.length > 1e-6:
+                k = Quaternion(ax.normalized(), -swing) @ k
+            curl = (k, ROLL_LEAD_CURL * env / 6)
+        else:                                                    # 划水：沿体侧滑动（绕横轴，左右相同）+ 扭转（绕鳍的长轴）
+            lst.append((AX_X, ROLL_SCULL_SWEEP * env * math.sin(scull)))
+            lst.append((r1, mg * ROLL_SCULL_TWIST * env * math.cos(scull)))
+        rots[f'humerus_{s}'] = lst
+        for name in ctx['fin_parts'][s]:
+            rots[name] = [(AX_Y, sg * fold / 6)] + ([curl] if curl else [])
+    return body, rots
+
+
 ACTIONS = {
     'breach': (breach, BREACH_LEN),
+    'turn': (turn, TURN_LEN),
+    'roll': (roll, ROLL_LEN),
 }
 
 

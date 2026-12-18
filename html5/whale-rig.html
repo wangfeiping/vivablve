@@ -46,7 +46,7 @@
   #loading .fill { height: 100%; width: 0; background: #5fb2e8; transition: width .15s; }
   #error { color: #ff8a80; max-width: 420px; text-align: center; }
   .off { opacity: .4; pointer-events: none; }
-  #b-breach { min-width: 76px; }
+  .act-btn { min-width: 76px; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -83,8 +83,10 @@
   </div>
   </div>
 
-  <h2>动作：跃身出海</h2>
-  <div class="row"><span>播放</span><button id="b-breach">▶ 播放</button></div>
+  <h2>动作</h2>
+  <div class="row"><span>跃身出海</span><button class="act-btn" data-act="breach">▶ 预览</button></div>
+  <div class="row"><span>侧身急转</span><button class="act-btn" data-act="turn" title="海面下侧翻、扬起胸鳍，绕一圈后翻回正面">▶ 预览</button></div>
+  <div class="row"><span>翻身</span><button class="act-btn" data-act="roll" title="沿直线游，同时以身体为轴翻转一圈">▶ 预览</button></div>
   <div class="row"><label for="o-time">时间</label><input type="range" id="o-time" min="0" max="8" step="0.01" value="0"><output id="v-time">0.0s</output></div>
   <div class="row"><label for="o-rate">播放速度</label><input type="range" id="o-rate" min="0.1" max="1.5" step="0.05" value="1"><output id="v-rate">1.00</output></div>
   <div class="row"><label for="o-loop">循环播放</label><input type="checkbox" id="o-loop" checked></div>
@@ -175,7 +177,9 @@ resize();
 
 let model, materials = [], bones = [], byName = {}, home, radius = 1;
 const pouchMeshes = [];                                  // 带「喉囊」形变目标的网格（身体、口腔各一块）
-let mixer, breachAction, restPlacement;
+let mixer, restPlacement;
+const actions = {};                                      // 烘焙进模型的动作：breach 跃身出海、turn 侧身急转、roll 翻身
+const ACT_VIEW = { breach: 'boat', turn: 'under', roll: 'under' };         // 切换动作时的默认视角
 let boneLines, jointPts;
 const hiddenGroups = new Set();
 
@@ -227,13 +231,12 @@ new GLTFLoader().load(MODEL_URL, (gltf) => {
   buildLegend();
   restPlacement = model.position.clone();
   mixer = new THREE.AnimationMixer(model);
-  const clip = gltf.animations.find((a) => a.name === 'breach');
-  if (clip) {
-    breachAction = mixer.clipAction(clip);
-    breachAction.clampWhenFinished = true;
-    $('o-time').max = clip.duration;
-  } else {
-    $('b-breach').disabled = true;
+  for (const btn of document.querySelectorAll('.act-btn')) {
+    const clip = gltf.animations.find((a) => a.name === btn.dataset.act);
+    if (clip) {
+      actions[clip.name] = mixer.clipAction(clip);
+      actions[clip.name].clampWhenFinished = true;
+    } else btn.disabled = true;
   }
   const nDef = bones.filter((b) => b.userData.deform).length;
   $('i-stat').textContent = `${bones.length} 根骨骼 · ${nDef} 根参与蒙皮 · 其余（肋骨、胸骨、骨盆残骨）仅作解剖参考`;
@@ -431,8 +434,9 @@ $('b-collapse').addEventListener('click', (e) => {
   e.currentTarget.title = collapsed ? '展开控制面板' : '收起控制面板';
 });
 
-// ------------------------------------------------------------ 动作：跃身出海
-// 动画片段 breach 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
+// ------------------------------------------------------------ 动作：跃身出海、侧身急转、翻身
+// 动画片段 breach、turn、roll 由 tools/whale_actions.py 烘焙进模型，海面在模型坐标 y = 0。
+// 每个动作有自己的“▶ 预览”按钮；时间、播放速度、循环、海洋环境、视角对当前的动作起作用。
 const SKY = new THREE.Color(0x9cc4dc), STUDIO_BG = scene.background.clone();
 // 海洋环境（海面、天空、雪山、水下、浪花）：见 env/ocean.js
 const ocean = new OceanEnvironment({ renderer, scene, camera, sun, hemi, base: '.' });
@@ -463,12 +467,32 @@ function setOcean(on) {
   }
 }
 
-const breach = { active: false, playing: false, saved: null };
+const breach = { active: false, playing: false, saved: null, name: 'breach' };
+let breachAction = null;                                 // 当前的动作
 function setPlaying(on) {
   breach.playing = on;
-  $('b-breach').textContent = on ? '❚❚ 暂停' : '▶ 播放';
+  for (const btn of document.querySelectorAll('.act-btn'))
+    btn.textContent = on && btn.dataset.act === breach.name ? '❚❚ 暂停' : '▶ 预览';
+}
+// 换一个动作：停下原来的，从头开始新的（时间滑块的范围、默认视角跟着换）
+function selectAction(name) {
+  if (!actions[name] || (breachAction && breach.name === name)) return;
+  const was = breachAction;
+  breach.name = name;
+  breachAction = actions[name];
+  $('o-time').max = breachAction.getClip().duration;
+  $('o-time').value = 0; $('v-time').textContent = '0.0s';
+  $('o-view').value = ACT_VIEW[name];
+  if (breach.active) {
+    was?.stop();
+    ocean.resetTracking();
+    breachAction.reset().play();
+    applyLoop();
+    setView(ACT_VIEW[name]);
+  }
 }
 function enterBreach() {
+  breachAction ??= actions[breach.name];
   if (breach.active || !breachAction) return;
   breach.active = true;
   breach.saved = { skin: $('o-skin').value, bones: $('o-bones').checked, cam: camera.position.clone(), target: controls.target.clone() };
@@ -512,12 +536,14 @@ function exitBreach() {
 function applyLoop() {
   breachAction.setLoop($('o-loop').checked ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
 }
-$('b-breach').addEventListener('click', () => {
+for (const btn of document.querySelectorAll('.act-btn')) btn.addEventListener('click', () => {
+  const name = btn.dataset.act, same = breach.active && breach.name === name;
+  selectAction(name);
   enterBreach();
   if (!breach.playing && breachAction.time >= breachAction.getClip().duration - 1e-3) breachAction.time = 0;
   breachAction.paused = false;
   breachAction.enabled = true;
-  setPlaying(!breach.playing);
+  setPlaying(same ? !breach.playing : true);
 });
 $('o-time').addEventListener('input', (e) => {
   enterBreach();
@@ -528,7 +554,7 @@ $('o-time').addEventListener('input', (e) => {
   $('v-time').textContent = (+e.target.value).toFixed(1) + 's';
 });
 $('o-rate').addEventListener('input', (e) => { $('v-rate').textContent = (+e.target.value).toFixed(2); });
-$('o-loop').addEventListener('change', () => { if (breachAction) applyLoop(); });
+$('o-loop').addEventListener('change', () => { if (breach.active) applyLoop(); });
 $('o-sea').addEventListener('change', (e) => {
   if (!breach.active) return;
   setOcean(e.target.checked);
@@ -668,7 +694,7 @@ setInterval(() => {
 }, 100);
 
 window.whale = { get bones() { return bones; }, get byName() { return byName; }, get mixer() { return mixer; },
-  get breachAction() { return breachAction; }, enterBreach, exitBreach, ocean, setView, THREE };
+  get breachAction() { return breachAction; }, actions, selectAction, enterBreach, exitBreach, ocean, setView, THREE };
 </script>
 </body>
 </html>
